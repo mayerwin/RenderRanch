@@ -137,6 +137,12 @@ func (a *App) serveUI() error {
 					s.RememberRole, _ = v.(bool)
 				case "auto_update":
 					s.AutoUpdate, _ = v.(bool)
+				case "auto_join":
+					s.AutoJoin, _ = v.(bool)
+				case "auto_accept":
+					s.AutoAccept, _ = v.(bool)
+				case "trust_files":
+					s.TrustFiles, _ = v.(bool)
 				case "update_check":
 					if p, _ := v.(string); p == "daily" || p == "weekly" || p == "monthly" || p == "never" {
 						s.UpdateCheck = p

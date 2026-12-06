@@ -23,7 +23,7 @@ import (
 )
 
 // Version is set at build time with -ldflags "-X main.Version=x.y.z".
-var Version = "1.3.0-dev"
+var Version = "1.3.1-dev"
 
 // dataFlag is --data as given, so a restart after an update keeps it.
 var dataFlag string
@@ -60,6 +60,7 @@ func main() {
 	noBrowser := flag.Bool("no-browser", false, "do not open the control page in the browser")
 	afterUpdate := flag.Bool("after-update", false, "internal: started by the updater")
 	flag.StringVar(&computerName, "name", "", "name shown for this computer (default: its hostname)")
+	trustFiles := flag.Bool("trust-files", false, "worker: render files that run Python or read network shares (\"Trust this farm's files\"); only for a server you trust")
 	flag.Parse()
 	if flag.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "unexpected arguments: %v (see --help)\n", flag.Args())
@@ -111,6 +112,9 @@ func main() {
 	}
 	if *serverAddr != "" {
 		app.settings.ServerAddress = *serverAddr
+	}
+	if *trustFiles {
+		app.updateSettings(func(st *Settings) { st.TrustFiles = true })
 	}
 
 	switch *role {

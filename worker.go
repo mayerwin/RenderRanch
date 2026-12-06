@@ -49,6 +49,7 @@ type Worker struct {
 	others    []Found    // servers on the network this computer has not joined
 	joining   *JoinState // asking a server to accept this computer
 	joinStop  chan struct{}
+	autoAt    time.Time // last automatic join attempt
 }
 
 // JoinState is shown on the worker page while it asks a server to join.
@@ -246,8 +247,12 @@ func (w *Worker) refreshOthers(found []Found) {
 	for _, p := range loadPairings(w.p) {
 		joined[p.Fingerprint] = true
 	}
+	fixed := w.serverAddress()
 	var others []Found
 	for _, f := range found {
+		if fixed != "" && f.Addr != fixed {
+			continue // an address was given: never offer (or auto-join) another server
+		}
 		if !joined[f.Hello.Fingerprint] {
 			others = append(others, f)
 		}
@@ -271,6 +276,30 @@ func (w *Worker) joinMessage(prefix string) string {
 		return prefix + " Looking for a RenderRanch server on the network… Open the app on the server computer."
 	}
 	return prefix + " Choose the server to join below."
+}
+
+// autoJoin: a computer in no farm yet asks the only server it finds (or the
+// one at the address it was given), when "Join automatically" is on.
+func (w *Worker) autoJoin() {
+	if w.local || !w.app.Settings().AutoJoin {
+		return
+	}
+	w.mu.Lock()
+	busy := w.joining != nil && w.joining.Status == "asking"
+	recent := time.Since(w.autoAt) < time.Minute
+	var only string
+	if len(w.others) == 1 {
+		only = w.others[0].Hello.Fingerprint
+	}
+	w.mu.Unlock()
+	if busy || recent || only == "" {
+		return
+	}
+	w.mu.Lock()
+	w.autoAt = time.Now()
+	w.mu.Unlock()
+	log.Printf("joining the only server found, automatically")
+	w.Join(only)
 }
 
 // Join asks the server with this fingerprint (from the page's list) to
@@ -344,6 +373,7 @@ func (w *Worker) step() bool {
 			return false
 		}
 		w.refreshOthers(nil)
+		w.autoJoin()
 		w.set("join", w.joinMessage("Not part of a farm yet."))
 		return false
 	}
@@ -488,7 +518,8 @@ func (w *Worker) workerName() string { return hostname() }
 
 func (w *Worker) ensureFlamenco(relayURL string, hello Hello) error {
 	s := w.app.Settings()
-	key := fmt.Sprintf("%s|%s|%s|%v|%v", relayURL, hello.ServerID, w.blender, s.LowPriority, s.UseGPU)
+	scripts := w.local || s.TrustFiles // the server's own worker renders the user's own files
+	key := fmt.Sprintf("%s|%s|%s|%v|%v|%v", relayURL, hello.ServerID, w.blender, s.LowPriority, s.UseGPU, scripts)
 	w.mu.Lock()
 	running := w.cmd != nil && !closed(w.cmdDone)
 	sameKey := w.cmdKey == key
@@ -535,6 +566,7 @@ func (w *Worker) ensureFlamenco(relayURL string, hello Hello) error {
 		"RR_BLENDER="+w.blender,
 		"RR_LOWPRIO="+b2s(s.LowPriority),
 		"RR_GPU="+b2s(s.UseGPU),
+		"RR_TRUST_BLEND="+b2s(scripts),
 		"RR_WORKER="+w.workerName(),
 	)
 	cmd.Env = env
@@ -654,7 +686,7 @@ func (w *Worker) report() {
 	w.lastRep = time.Now()
 	prog := w.prog.Snapshot()
 	rep := WorkerReport{Name: w.workerName(), OS: osLabel(), AppVersion: Version, BlenderVersion: w.blenderV,
-		Device: w.device(), Enabled: w.enabled(), State: w.state, Local: w.local}
+		Device: w.device(), Enabled: w.enabled(), State: w.state, Local: w.local, Trusted: w.app.Settings().TrustFiles}
 	if prog.Active {
 		rep.Progress = &prog
 	}

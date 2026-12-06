@@ -124,6 +124,9 @@ type Settings struct {
 	ServerAddress string `json:"server_address"`  // worker: fixed server instead of discovery
 	BlenderPath   string `json:"blender_path"`    // server: Blender chosen by the user
 	LastOutputDir string `json:"last_output_dir"` // server: remembered output parent
+	AutoJoin      bool   `json:"auto_join"`       // worker: join the only server found, without a click
+	AutoAccept    bool   `json:"auto_accept"`     // server: accept computers that ask, without a click
+	TrustFiles    bool   `json:"trust_files"`     // worker: render files that run Python or read network shares
 
 	UpdateCheck     string    `json:"update_check"` // daily, weekly (default), monthly, never
 	AutoUpdate      bool      `json:"auto_update"`  // install updates by itself (default on)
@@ -132,7 +135,8 @@ type Settings struct {
 }
 
 func defaultSettings() Settings {
-	return Settings{WorkerEnabled: true, LowPriority: true, UseGPU: true, ServerRenders: true, UpdateCheck: "weekly", AutoUpdate: true}
+	return Settings{WorkerEnabled: true, LowPriority: true, UseGPU: true, ServerRenders: true, UpdateCheck: "weekly", AutoUpdate: true,
+		AutoJoin: true, AutoAccept: true}
 }
 
 func loadSettings(path string) Settings {

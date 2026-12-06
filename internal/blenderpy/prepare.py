@@ -137,6 +137,108 @@ try:
 except Exception:
     pass
 
+# --- Does this file need a computer that trusts the farm's files? ----------
+# Computers that do not trust the farm (the default) render with Python off
+# and ignore files outside the .blend (setup_render.py). A file that relies
+# on either goes only to trusted computers (this one, and those with "Trust
+# this farm's files" on), so no computer renders it differently.
+trust = []
+
+
+def network(fp):
+    # Windows reads two leading separators (\\, \/, /\) as a network path;
+    # Blender reads only "//" as "next to the .blend".
+    return len(fp) > 2 and fp[0] in "\\/" and fp[1] in "\\/" and not fp.startswith("//")
+
+
+def remote_drive(fp):
+    if os.name != "nt" or len(fp) < 2 or fp[1] != ":":
+        return False
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.GetDriveTypeW(fp[:2] + "\\") == 4  # DRIVE_REMOTE
+    except Exception:
+        return False
+
+
+def outside(fp):
+    """A path a trusted computer may read and an untrusted one ignores."""
+    if not fp or fp.startswith("//"):
+        return False
+    if network(fp) or remote_drive(fp):
+        return True
+    return os.path.isabs(fp) and (os.path.exists(fp) or os.path.isdir(os.path.dirname(fp)))
+
+
+# Packed data keeps its old path as a label; a network label would only make
+# the other computers refuse the file, so it becomes a plain file name.
+for coll in ("images", "sounds", "fonts"):
+    for idb in getattr(bpy.data, coll, []):
+        fp = getattr(idb, "filepath", "") or ""
+        if getattr(idb, "packed_file", None) is not None and network(fp):
+            try:
+                if hasattr(idb, "filepath_raw"):
+                    idb.filepath_raw = "//" + os.path.basename(fp.replace("\\", "/"))
+                else:
+                    idb.filepath = "//" + os.path.basename(fp.replace("\\", "/"))
+            except Exception:
+                pass
+
+ext = []
+try:
+    ext = [fp for fp in bpy.utils.blend_paths(absolute=False, packed=False, local=False) if outside(fp)]
+except Exception:
+    pass
+for ob in bpy.data.objects:
+    for md in ob.modifiers:
+        if md.type == "FLUID" and getattr(md, "fluid_type", "") == "DOMAIN":
+            d = getattr(md.domain_settings, "cache_directory", "")
+            if outside(d):
+                ext.append(d)
+
+trees = [getattr(sc, a, None) for sc in bpy.data.scenes for a in ("node_tree", "compositing_node_group")]
+fo_local = []
+for t in trees:
+    if t is None or not info["use_compositing"]:
+        continue
+    for n in t.nodes:
+        if n.bl_idname == "CompositorNodeOutputFile" and not n.mute:
+            d = getattr(n, "base_path", None) or getattr(n, "directory", "") or ""
+            if outside(d):
+                ext.append(d)
+            else:
+                fo_local.append(n.name)
+if fo_local:
+    info["warnings"].append("File Output node '%s' saves its images on the computer that renders each frame; the farm collects only the main image." % fo_local[0])
+if ext:
+    trust.append("it reads files outside the .blend (%s)" % ext[0])
+
+py = []
+owners = []
+for attr in dir(bpy.data):
+    coll = getattr(bpy.data, attr, None)
+    if isinstance(coll, bpy.types.bpy_prop_collection) and attr not in ("window_managers", "screens", "workspaces"):
+        try:
+            owners.extend(coll)
+        except Exception:
+            pass
+owners += [getattr(o, "node_tree", None) for o in owners if getattr(o, "node_tree", None) is not None]
+for idb in owners:
+    ad = getattr(idb, "animation_data", None)
+    for fc in (ad.drivers if ad else []):
+        d = fc.driver
+        if d.type == "SCRIPTED" and not getattr(d, "is_simple_expression", False):
+            if "a Python driver on '%s'" % idb.name not in py:
+                py.append("a Python driver on '%s'" % idb.name)
+            break
+for t in bpy.data.texts:
+    if t.use_module:
+        py.append("the script '%s'" % t.name)
+if py:
+    trust.append("it runs Python (%s)" % ", ".join(py[:3]))
+info["needs_trust"] = bool(trust)
+info["trust_reasons"] = trust
+
 os.makedirs(os.path.dirname(out_blend), exist_ok=True)
 bpy.ops.wm.save_as_mainfile(filepath=out_blend, copy=True, compress=True, relative_remap=False)
 info["packed_size"] = os.path.getsize(out_blend)

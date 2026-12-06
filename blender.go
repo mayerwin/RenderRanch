@@ -245,7 +245,27 @@ func downloadBlender(p *Paths, version string, prog *Progress) (string, error) {
 }
 
 // ensureBlenderVersion returns a Blender of exactly this version, downloading it if needed.
+var blenderVersionRe = regexp.MustCompile(`^(\d{1,2})\.(\d{1,2})(\.\d{1,3})?$`)
+
+// minBlender is the oldest Blender a worker accepts to run for a server: a
+// server cannot make workers run an old build with known-vulnerable file
+// readers.
+const minBlenderMajor, minBlenderMinor = 4, 2
+
+func blenderVersionOK(v string) bool {
+	m := blenderVersionRe.FindStringSubmatch(v)
+	if m == nil {
+		return false
+	}
+	maj, _ := strconv.Atoi(m[1])
+	mnr, _ := strconv.Atoi(m[2])
+	return maj > minBlenderMajor || maj == minBlenderMajor && mnr >= minBlenderMinor
+}
+
 func ensureBlenderVersion(p *Paths, version string, prog *Progress) (string, error) {
+	if !blenderVersionOK(version) {
+		return "", fmt.Errorf("the server asks for Blender %q: workers only use Blender %d.%d or newer", cleanName(version), minBlenderMajor, minBlenderMinor)
+	}
 	for _, b := range findBlenders(p) {
 		if b.Version == version {
 			return b.Path, nil

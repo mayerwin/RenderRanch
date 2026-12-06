@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -37,6 +38,7 @@ type RenderOptions struct {
 	Samples              int  `json:"samples"`
 	UseGPU               bool `json:"use_gpu"`
 	ForcePNG             bool `json:"force_png"`
+	NeedsTrust           bool `json:"needs_trust"` // only computers that trust the farm's files render it
 }
 
 // CurrentTask is written by the task runner so the worker page can say what it does.
@@ -148,6 +150,17 @@ func taskRender(server, jobID, chunk string) error {
 	if err != nil {
 		return err
 	}
+	if os.Getenv("RR_TRUST_BLEND") != "1" {
+		if spec.Options.NeedsTrust {
+			// The server gives these only to trusted computers; one whose
+			// switch was just turned off hands the task back instead of
+			// rendering it differently.
+			return errors.New("this render runs scripts or reads network files: only computers that trust this farm's files render it")
+		}
+		if err := checkBlendPaths(blend); err != nil {
+			return err
+		}
+	}
 
 	out, err := os.MkdirTemp(p.Tmp, "frames-")
 	if err != nil {
@@ -183,7 +196,15 @@ func renderFrames(p *Paths, server, jobID string, spec TaskSpec, blend, out, scr
 		digits = 5
 	}
 	pattern := filepath.Join(out, "frame_"+strings.Repeat("#", digits))
-	cmd := exec.Command(blender, "-b", blend, "-y", "--python", filepath.Join(scripts, "setup_render.py"),
+	// Python inside the .blend (scripted drivers, auto-run scripts) runs only
+	// when this computer allows it ("Trust this farm's files", or the
+	// server's own worker): a file from another computer must not be able to
+	// run programs here. setup_render.py is ours and runs either way.
+	autoexec := "--disable-autoexec"
+	if os.Getenv("RR_TRUST_BLEND") == "1" {
+		autoexec = "--enable-autoexec"
+	}
+	cmd := exec.Command(blender, "-b", autoexec, blend, "--python", filepath.Join(scripts, "setup_render.py"),
 		"-o", pattern, "-f", blenderFrameArg(frames))
 	cmd.Env = append(os.Environ(), "RR_RENDER_OPTS="+string(optJSON))
 	hideWindow(cmd)
@@ -249,7 +270,9 @@ func renderFrames(p *Paths, server, jobID string, spec TaskSpec, blend, out, scr
 	for sc.Scan() {
 		line := sc.Text()
 		fmt.Println(line)
-		if m := savedRe.FindStringSubmatch(line); m != nil {
+		if m := savedRe.FindStringSubmatch(line); m != nil && filepath.Clean(filepath.Dir(m[1])) == filepath.Clean(out) {
+			// Only frames Blender wrote into this task's folder: the .blend
+			// can make Blender print other "Saved:" paths.
 			uploads <- m[1]
 		} else if strings.HasPrefix(line, "RR_DEVICE ") {
 			os.WriteFile(filepath.Join(p.Worker, "device.txt"), []byte(strings.TrimPrefix(line, "RR_DEVICE ")), 0o644)

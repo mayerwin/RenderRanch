@@ -291,7 +291,7 @@ func (f *flamencoAPI) version() (string, error) {
 	return v.Version, err
 }
 
-func (f *flamencoAPI) submitJob(name string, settings map[string]any, metadata map[string]string) (*fJob, error) {
+func (f *flamencoAPI) submitJob(name string, settings map[string]any, metadata map[string]string, workerTag string) (*fJob, error) {
 	in := map[string]any{
 		"name":               name,
 		"type":               "render-ranch",
@@ -299,6 +299,9 @@ func (f *flamencoAPI) submitJob(name string, settings map[string]any, metadata m
 		"settings":           settings,
 		"metadata":           metadata,
 		"submitter_platform": "manager",
+	}
+	if workerTag != "" {
+		in["worker_tag"] = workerTag
 	}
 	var out fJob
 	err := f.do("POST", "/api/v3/jobs", in, &out)
@@ -339,6 +342,33 @@ func (f *flamencoAPI) workerDetail(id string) (*fWorker, error) {
 	var out fWorker
 	err := f.do("GET", "/api/v3/worker-mgt/workers/"+id, nil, &out)
 	return &out, err
+}
+
+type fTag struct {
+	ID          string `json:"id,omitempty"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+func (f *flamencoAPI) tags() ([]fTag, error) {
+	var out struct {
+		Tags []fTag `json:"tags"`
+	}
+	err := f.do("GET", "/api/v3/worker-mgt/tags", nil, &out)
+	return out.Tags, err
+}
+
+func (f *flamencoAPI) createTag(t fTag) (*fTag, error) {
+	var out fTag
+	err := f.do("POST", "/api/v3/worker-mgt/tags", t, &out)
+	return &out, err
+}
+
+func (f *flamencoAPI) setWorkerTags(workerID string, tagIDs []string) error {
+	if tagIDs == nil {
+		tagIDs = []string{}
+	}
+	return f.do("POST", "/api/v3/worker-mgt/workers/"+workerID+"/settags", map[string]any{"tag_ids": tagIDs}, nil)
 }
 
 func (f *flamencoAPI) deleteWorker(id string) error {

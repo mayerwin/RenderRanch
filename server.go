@@ -50,6 +50,11 @@ type BlendInfo struct {
 	Samples              *int     `json:"samples"`
 	HasSound             bool     `json:"has_sound"`
 	PackedSize           int64    `json:"packed_size"`
+	// NeedsTrust: the file runs Python or reads files outside itself, so
+	// only computers that trust this farm's files render it (the others
+	// would render it differently). TrustReasons says why, for the page.
+	NeedsTrust   bool     `json:"needs_trust"`
+	TrustReasons []string `json:"trust_reasons"`
 }
 
 // JobOptions are the choices made on the "New render" card.
@@ -111,6 +116,7 @@ type WorkerReport struct {
 	Progress       *ProgressInfo `json:"progress"`
 	Local          bool          `json:"local"`
 	FramesDone     int           `json:"frames_done"`
+	Trusted        bool          `json:"trusted"` // renders files that need trust (scripts, network paths)
 	LastSeen       time.Time     `json:"last_seen"`
 }
 
@@ -143,6 +149,8 @@ type Server struct {
 	httpSrv     *http.Server
 	local       *Worker
 	listenErr   string
+	trustID     string          // Flamenco tag of the computers that trust this farm's files
+	tagged      map[string]bool // Flamenco worker ID -> in that tag, as last set
 }
 
 func newServer(app *App) *Server {
@@ -158,6 +166,7 @@ func newServer(app *App) *Server {
 	}
 	s.cert, s.fingerprint = cert, fp
 	s.auth = newFarmAuth(app.paths.Server, fp)
+	s.auth.autoAccept = func() bool { return app.Settings().AutoAccept }
 	return s
 }
 
@@ -672,7 +681,7 @@ func (s *Server) taskSpec(job *Job) (TaskSpec, bool) {
 	return TaskSpec{JobID: job.ID, Name: job.Name, SHA: job.SHA, Size: job.Size, BlenderVersion: job.BlenderUsed,
 		Ext: job.Ext, Digits: job.Digits, Options: RenderOptions{
 			ResolutionPercentage: job.Options.ResolutionPercentage, Samples: job.Options.Samples, UseGPU: job.Options.UseGPU,
-			ForcePNG: job.Info.IsMovie}}, true
+			ForcePNG: job.Info.IsMovie, NeedsTrust: job.Info.NeedsTrust}}, true
 }
 
 func (s *Server) job(id string) *Job {
@@ -739,6 +748,12 @@ func (s *Server) receiveFrame(w http.ResponseWriter, r *http.Request, id string,
 	if !strings.EqualFold(want, hex.EncodeToString(h.Sum(nil))) {
 		os.Remove(tmp.Name())
 		http.Error(w, "frame corrupted in transit", 400)
+		return
+	}
+	if err := checkFrame(tmp.Name(), job.Ext); err != nil {
+		os.Remove(tmp.Name())
+		log.Printf("frame %d of %s refused: %v", n, job.Name, err)
+		http.Error(w, err.Error(), 400)
 		return
 	}
 	os.Remove(final)
@@ -975,6 +990,11 @@ func (s *Server) prepare(j *Job, blender string) {
 		return
 	}
 	fi, _ := os.Stat(packed)
+	if err := checkBlendPaths(packed); err != nil && !info.NeedsTrust {
+		// What a worker that does not trust the farm would refuse.
+		info.NeedsTrust = true
+		info.TrustReasons = append(info.TrustReasons, "a path Blender could not make relative points at a network share")
+	}
 	if compareVersions(info.FileVersion+".0", j.BlenderUsed) > 0 && !strings.HasPrefix(j.BlenderUsed, info.FileVersion) {
 		info.Warnings = append(info.Warnings, fmt.Sprintf("This file was saved with Blender %s, newer than the farm's Blender %s. Install Blender %s on this computer for an exact match.", info.FileVersion, j.BlenderUsed, info.FileVersion))
 	}
@@ -1139,9 +1159,18 @@ func (s *Server) submit(j *Job, frames []int) error {
 	if chunk <= 0 {
 		chunk = autoChunk(len(frames), s.activeWorkers())
 	}
+	tag := ""
+	if j.Info != nil && j.Info.NeedsTrust {
+		// Only computers that trust this farm's files get its tasks
+		// (Flamenco's worker tags); the others never see this render.
+		var err error
+		if tag, err = s.trustTag(); err != nil {
+			return fmt.Errorf("could not limit this render to trusted computers: %w", err)
+		}
+	}
 	fj, err := s.api.submitJob(blendStem(j.Name), map[string]any{
 		"rr_job": j.ID, "frames": framesToSpec(frames), "chunk_size": chunk,
-	}, map[string]string{"rr_job": j.ID, "source": j.Source})
+	}, map[string]string{"rr_job": j.ID, "source": j.Source}, tag)
 	if err != nil {
 		return err
 	}
@@ -1158,6 +1187,85 @@ func (s *Server) submit(j *Job, frames []int) error {
 	s.saveJob(j)
 	log.Printf("render started: %s, %d frames, %d per task", j.Name, len(frames), chunk)
 	return nil
+}
+
+const trustTagName = "RenderRanch: trusts the farm's files"
+
+// trustTag returns the ID of the Flamenco worker tag that holds the
+// computers trusting this farm's files, creating it the first time.
+func (s *Server) trustTag() (string, error) {
+	s.mu.Lock()
+	id, api := s.trustID, s.api
+	s.mu.Unlock()
+	if id != "" {
+		return id, nil
+	}
+	if api == nil {
+		return "", errors.New("the farm is not ready")
+	}
+	tags, err := api.tags()
+	if err != nil {
+		return "", err
+	}
+	for _, t := range tags {
+		if t.Name == trustTagName {
+			id = t.ID
+		}
+	}
+	if id == "" {
+		t, err := api.createTag(fTag{Name: trustTagName, Description: "Renders .blend files that run Python or read network shares. Set by RenderRanch."})
+		if err != nil {
+			return "", err
+		}
+		id = t.ID
+	}
+	s.mu.Lock()
+	s.trustID = id
+	s.mu.Unlock()
+	return id, nil
+}
+
+// syncTrustTags puts in the trust tag exactly the computers that trust this
+// farm's files: this computer, and those with "Trust this farm's files" on.
+// Renders that need trust are limited to that tag, so a computer whose
+// switch is off never gets one and never renders it differently.
+func (s *Server) syncTrustTags() {
+	s.mu.Lock()
+	api := s.api
+	s.mu.Unlock()
+	if api == nil {
+		return
+	}
+	id, err := s.trustTag()
+	if err != nil {
+		return
+	}
+	fws, err := api.workers()
+	if err != nil {
+		return
+	}
+	for _, fw := range fws {
+		s.mu.Lock()
+		rep := s.reports[strings.ToLower(fw.Name)]
+		want := rep != nil && (rep.Local || rep.Trusted)
+		have, known := s.tagged[fw.ID]
+		s.mu.Unlock()
+		if rep == nil || (known && have == want) {
+			continue // unknown computers keep what they had until they report
+		}
+		var ids []string
+		if want {
+			ids = []string{id}
+		}
+		if api.setWorkerTags(fw.ID, ids) == nil {
+			s.mu.Lock()
+			if s.tagged == nil {
+				s.tagged = map[string]bool{}
+			}
+			s.tagged[fw.ID] = want
+			s.mu.Unlock()
+		}
+	}
 }
 
 // Action handles the buttons of a render card.
@@ -1231,6 +1339,7 @@ func (s *Server) refreshLoop() {
 			return
 		case <-time.After(2 * time.Second):
 		}
+		s.syncTrustTags()
 		s.mu.Lock()
 		var active []*Job
 		for _, j := range s.jobs {
@@ -1311,6 +1420,7 @@ type WorkerView struct {
 	Device     string        `json:"device"`
 	Blender    string        `json:"blender"`
 	Local      bool          `json:"local"`
+	Trusted    bool          `json:"trusted"`
 	FramesDone int           `json:"frames_done"`
 	Progress   *ProgressInfo `json:"progress"`
 }
@@ -1439,7 +1549,7 @@ func (s *Server) View() ServerView {
 			wv.Detail = taskLabel(fw.Task.Name, jobNames[fw.Task.JobID])
 		}
 		if rep != nil && time.Since(rep.LastSeen) < 30*time.Second {
-			wv.Device, wv.Blender, wv.Local, wv.FramesDone = rep.Device, rep.BlenderVersion, rep.Local, rep.FramesDone
+			wv.Device, wv.Blender, wv.Local, wv.FramesDone, wv.Trusted = rep.Device, rep.BlenderVersion, rep.Local, rep.FramesDone, rep.Trusted || rep.Local
 			if wv.OS == "" {
 				wv.OS = rep.OS
 			}
@@ -1457,7 +1567,7 @@ func (s *Server) View() ServerView {
 			continue
 		}
 		wv := WorkerView{Name: rep.Name, OS: rep.OS, State: "preparing", Detail: rep.State, Device: rep.Device,
-			Blender: rep.BlenderVersion, Local: rep.Local, FramesDone: rep.FramesDone, Progress: rep.Progress}
+			Blender: rep.BlenderVersion, Local: rep.Local, Trusted: rep.Trusted || rep.Local, FramesDone: rep.FramesDone, Progress: rep.Progress}
 		if !rep.Enabled {
 			wv.State, wv.Detail = "paused", "Rendering turned off on that computer"
 		}

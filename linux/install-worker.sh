@@ -1,11 +1,14 @@
 #!/bin/sh
 # Install RenderRanch as an on-demand worker service on Linux (systemd).
 #
-#   sudo ./install-worker.sh --user render --join [--name Garage-PC] [--server 192.168.1.20] [--allow 192.168.1.0/24] [--memory-max 24G] [--binary ./renderranch]
+#   sudo ./install-worker.sh --user render --join [--name Garage-PC] [--server 192.168.1.20] [--allow 192.168.1.0/24] [--memory-max 24G] [--trust-files] [--binary ./renderranch]
 #
-# --join asks the server to accept this computer, and waits until you click Allow on the
-# server's page (it prints a code the page shows too, to compare if you want);
-# --server <address> helps when discovery cannot reach the server (VMs, VPNs).
+# --join asks the server to accept this computer: accepted at once when the server
+# accepts new computers automatically (the default), otherwise when you click Allow on
+# the server's page (it prints a code the page shows too, to compare if you want);
+# --server <address> helps when discovery cannot reach the server (VMs, VPNs);
+# --trust-files also renders files that run Python or read network shares, which the
+# server gives only to computers that trust it (use only for a server you trust).
 # Without --join, the worker renders for no one until you run, as that user:
 #   /opt/renderranch/renderranch join --name <name> [--server <address>]
 #
@@ -28,6 +31,7 @@ BINARY="./renderranch"
 MEMMAX=""
 JOIN=""
 SERVER=""
+TRUST_ARG=""
 UNINSTALL=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -39,6 +43,7 @@ while [ $# -gt 0 ]; do
     --join) JOIN=1; shift
       case "${1:-}" in ""|--*) ;; *) echo "--join no longer takes a farm code: run it without one and click Allow on the server page" >&2; exit 2 ;; esac ;;
     --server) SERVER="$2"; shift 2 ;;
+    --trust-files) TRUST_ARG=" --trust-files"; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
@@ -89,7 +94,7 @@ Wants=network-online.target
 
 [Service]
 User=$USER_NAME
-ExecStart=/opt/renderranch/renderranch --role worker --service --listen 127.0.0.1:47809$NAME_ARG$SERVER_ARG
+ExecStart=/opt/renderranch/renderranch --role worker --service --listen 127.0.0.1:47809$NAME_ARG$SERVER_ARG$TRUST_ARG
 Restart=on-failure
 RestartSec=5
 Nice=10

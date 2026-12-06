@@ -175,7 +175,9 @@ type PairedWorker struct {
 // Joining a farm works like Bluetooth pairing:
 //   - the worker asks a server it found (a click on the worker page, or
 //     "renderranch join" on Linux);
-//   - the server page shows the request, and someone clicks Allow there;
+//   - the server page shows the request, and someone clicks Allow there
+//     (or the server accepts it by itself: "Accept new computers
+//     automatically", on by default, see mayAutoAcceptLocked);
 //   - both pages show the same 6-digit code. Comparing it is optional: it
 //     proves no other device on the network answered in the server's place.
 //
@@ -184,8 +186,10 @@ type PairedWorker struct {
 // device in the middle cannot choose values that give both sides the same
 // code: it gets one guess in a million per attempt.
 //
-// Nobody joins without the Allow click on the server, so a stranger on the
-// network gets nothing from it (no .blend, no Flamenco API).
+// With automatic accepting turned off, nobody joins without the Allow click,
+// so a stranger on the network gets nothing (no .blend, no Flamenco API).
+// Either way a worker cannot make the server run anything: the server only
+// stores the frames it asked for, after checking they are images (frames.go).
 
 // pairCode is the code both pages show while a computer asks to join.
 func pairCode(fp, workerNonce, serverNonce string) string {
@@ -234,12 +238,16 @@ type farmAuth struct {
 	// (a device in the middle would abandon those that don't match), so the
 	// page shows them next to the requests.
 	abandoned map[string][]time.Time
+
+	autoAccept func() bool     // the server setting "accept new computers automatically"
+	autoTimes  []time.Time     // recent automatic accepts (capped, see reveal)
+	removed    map[string]bool // names removed from the farm: they need a click to come back
 }
 
 func newFarmAuth(dir, fp string) *farmAuth {
 	a := &farmAuth{file: filepath.Join(dir, "paired-workers.json"), fp: fp,
 		workers: map[string]*PairedWorker{}, requests: map[string]*JoinRequest{}, perNet: map[string][]time.Time{},
-		abandoned: map[string][]time.Time{}}
+		abandoned: map[string][]time.Time{}, removed: map[string]bool{}}
 	if b, err := os.ReadFile(a.file); err == nil {
 		var list []*PairedWorker
 		if json.Unmarshal(b, &list) == nil {
@@ -252,7 +260,29 @@ func newFarmAuth(dir, fp string) *farmAuth {
 			log.Printf("the list of joined computers was damaged; computers have to join again")
 		}
 	}
+	if b, err := os.ReadFile(a.removedFile()); err == nil {
+		var names []string
+		json.Unmarshal(b, &names)
+		for _, n := range names {
+			a.removed[n] = true
+		}
+	}
 	return a
+}
+
+// removedFile keeps the names removed or refused on the server page, so
+// automatic accepting never lets them back in, even after a restart.
+func (a *farmAuth) removedFile() string {
+	return filepath.Join(filepath.Dir(a.file), "removed-computers.json")
+}
+
+func (a *farmAuth) saveRemovedLocked() {
+	names := make([]string, 0, len(a.removed))
+	for n := range a.removed {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	saveJSONPrivate(a.removedFile(), names)
 }
 
 func (a *farmAuth) saveLocked() {
@@ -454,7 +484,39 @@ func (a *farmAuth) reveal(id, nonce string) error {
 	q.workerNonce = nonce
 	q.Code = pairCode(a.fp, nonce, q.serverNonce)
 	log.Printf("%s (%s) asks to join this farm, code %s", q.Name, q.Addr, q.Code)
+	if a.autoAccept != nil && a.autoAccept() && a.mayAutoAcceptLocked(q) {
+		a.allowLocked(q, true)
+	}
 	return nil
+}
+
+// mayAutoAcceptLocked: a request is accepted without a click unless its
+// name is already in the farm or asked twice (it could be a device taking
+// another computer's place: the user compares the codes), or many computers
+// joined automatically in the last 10 minutes (a device inventing names).
+func (a *farmAuth) mayAutoAcceptLocked(q *JoinRequest) bool {
+	if a.removed[strings.ToLower(q.Name)] {
+		return false // removed by the user: coming back takes a click
+	}
+	for _, w := range a.workers {
+		if !w.Local && strings.EqualFold(w.Name, q.Name) {
+			return false
+		}
+	}
+	for _, o := range a.requests {
+		if o != q && o.state == "asking" && strings.EqualFold(o.Name, q.Name) {
+			return false
+		}
+	}
+	now := time.Now()
+	var keep []time.Time
+	for _, t := range a.autoTimes {
+		if now.Sub(t) < 10*time.Minute {
+			keep = append(keep, t)
+		}
+	}
+	a.autoTimes = keep
+	return len(keep) < 5
 }
 
 var errNoRequest = errors.New("this request expired or the server restarted: ask again")
@@ -500,23 +562,41 @@ func (a *farmAuth) decide(id string, allow bool) (string, error) {
 	if q == nil || q.workerNonce == "" || q.state != "asking" {
 		return "", errors.New("this request is no longer open")
 	}
-	q.At = now // the worker has joinAnswered to pick up the answer
 	if !allow {
+		q.At = now // the worker has joinAnswered to pick up the answer
 		q.state = "refused"
+		a.removed[strings.ToLower(q.Name)] = true // coming back takes a click
+		a.saveRemovedLocked()
 		log.Printf("refused %s (%s)", q.Name, q.Addr)
 		return q.Name, nil
 	}
+	a.allowLocked(q, false)
+	return q.Name, nil
+}
+
+// allowLocked pairs the computer of an open request.
+func (a *farmAuth) allowLocked(q *JoinRequest, auto bool) {
+	now := time.Now()
+	q.At = now // the worker has joinAnswered to pick up the answer
 	token := randomToken()
 	for h, w := range a.workers { // the same computer joining again replaces itself
 		if !w.Local && strings.EqualFold(w.Name, q.Name) {
 			delete(a.workers, h)
 		}
 	}
+	if a.removed[strings.ToLower(q.Name)] {
+		delete(a.removed, strings.ToLower(q.Name))
+		a.saveRemovedLocked()
+	}
 	a.workers[tokenHash(token)] = &PairedWorker{Name: q.Name, OS: q.OS, Since: now, TokenH: tokenHash(token)}
 	a.saveLocked()
 	q.state, q.token = "allowed", token
-	log.Printf("allowed %s (%s) to join this farm", q.Name, q.Addr)
-	return q.Name, nil
+	if auto {
+		a.autoTimes = append(a.autoTimes, now)
+		log.Printf("%s (%s) joined this farm (accepted automatically)", q.Name, q.Addr)
+	} else {
+		log.Printf("allowed %s (%s) to join this farm", q.Name, q.Addr)
+	}
 }
 
 // JoinWarning: an address that started join requests and never finished them.
@@ -573,6 +653,8 @@ func (a *farmAuth) forget(tokenH string) string {
 	}
 	delete(a.workers, tokenH)
 	a.saveLocked()
+	a.removed[strings.ToLower(w.Name)] = true
+	a.saveRemovedLocked()
 	return w.Name
 }
 

@@ -41,7 +41,7 @@ Under the hood, [Flamenco](https://flamenco.blender.org/), Blender Studio's rend
 ## 🚀 How it works
 
 1. On the main computer, open **RenderRanch** and choose **Server**. Pick your `.blend` file.
-2. On every other computer, open **RenderRanch** and choose **Worker**, then click **Join** next to your server. The first time only, click **Allow** on the server.
+2. On every other computer, open **RenderRanch** and choose **Worker**. It finds the server and joins it by itself.
 3. Check the settings (frames, size, samples) and press **Start rendering**.
 
 That's all. Every computer renders a share of the frames, and new computers can join in the middle of a render.
@@ -61,7 +61,7 @@ That's all. Every computer renders a share of the frames, and new computers can 
 - **The same Blender everywhere.** Workers use the server's exact Blender version: if a computer doesn't have it, RenderRanch downloads the official portable build from blender.org (checksum verified) into its own folder. Nothing is installed.
 - **Settings without opening Blender:** frame range and step, resolution percentage, samples (Cycles or EEVEE), GPU on/off, output folder.
 - **GPU rendering** with Cycles on NVIDIA (OptiX/CUDA), AMD (HIP) and Intel Arc (oneAPI), falling back to the CPU.
-- **MP4 at the end**, with the scene's sound when it has some. Frames come as PNG (or the image format set in the file).
+- **MP4 at the end**, with the scene's sound when it has some. Frames keep the file's format (PNG, EXR, TIFF, JPEG...).
 - **Checks your file first**: missing textures, no camera, caches that can't travel (fluid bakes, Alembic, VDB) are reported before you start.
 - **Survives problems:** a worker that crashes or is closed gives its frames back to the others; uploads are checksummed; pause, resume and cancel at any time; render only the missing frames afterwards.
 - **Keeps your computer usable:** workers render at low priority by default, and each computer has a switch to stop taking part.
@@ -102,10 +102,10 @@ Put it on every computer and double-click it (on Linux: `chmod +x renderranch`, 
 A Linux machine (a home server, a VM) can be a worker that you switch on only when you need it:
 
 ```bash
-sudo sh linux/install-worker.sh --user render --name Garage-PC --join --binary ./renderranch
+sudo sh linux/install-worker.sh --user render --name Garage-PC --server 192.168.1.20 --binary ./renderranch
 ```
 
-`--join` asks the server to accept this machine: click **Allow** on the server page (add `--server 192.168.1.20` if discovery can't reach it, e.g. from a VM). The script installs the binary in `/opt/renderranch` and three systemd units. The worker service does not start at boot. Port 47800 is held by systemd itself and answers on/off requests from the local network (narrow it with `--allow 192.168.1.10/32`):
+The worker joins the server by itself the first time it runs (`--server` is optional: it pins that server and helps when discovery can't reach it, e.g. from a VM; `--join` joins right away, during the install). The script installs the binary in `/opt/renderranch` and three systemd units. The worker service does not start at boot. Port 47800 is held by systemd itself and answers on/off requests from the local network (narrow it with `--allow 192.168.1.10/32`):
 
 ```bash
 curl -X POST -H 'Content-Type: application/json' -d '{"enabled":true}' http://garage-pc:47800/api/worker   # start
@@ -145,10 +145,13 @@ RenderRanch drives [Flamenco](https://flamenco.blender.org/), the open-source re
 
 ## 🔒 Security
 
-A render farm hands work from one computer to others, so RenderRanch is built so that nothing else can use it to run programs:
+A render farm hands work from one computer to others, so RenderRanch is built so that no computer in the farm, and nothing else, can use it to run programs on another one:
 
-- **Joining takes a click on both sides,** like pairing a Bluetooth device. You click **Join** on the worker, and the server page asks you to **Allow** it. Both pages show the same 6-digit code: comparing them is optional, and proves no other device answered in the server's place (the code is built so that a device in the middle can't make both sides match). After that, the worker only talks to that server, over TLS checked against the server's key, with its own secret token. A device that answers discovery, takes the server's address or sits in the middle gets nothing, and nobody joins without the Allow click. A worker never joins a farm by itself.
+- **Joining is automatic by default, and can be approved by hand.** A new worker joins the only server it finds, and the server accepts it. Turn off **Join the server automatically** on the worker to pick the server yourself, and **Accept new computers automatically** on the server to approve each one with **Allow**, like pairing a Bluetooth device: both pages then show the same 6-digit code, and comparing them proves no other device answered in the server's place. Even with automatic accepting, a computer you removed, or one using the name of a computer already in the farm, needs your click. After joining, the worker only talks to that server, over TLS checked against the server's key, with its own secret token.
 - **Workers run only render tasks.** Flamenco Worker can run any program its Manager names, so every task goes through a filter on the worker: only RenderRanch's own render and finish steps get through.
+- **A .blend from another computer can't run programs on a worker.** Workers render with Blender's script auto-run turned off (Python drivers and scripts inside the file don't run), with the file's other outputs (File Output nodes, fluid caches) sent to a scratch folder, and without reading files outside the packed .blend: a file that points at a network share is refused before Blender opens it. A server can't make a worker run a Blender older than 4.2.
+- **No render comes out different.** The server checks each file before rendering: one that runs Python (scripted drivers, add-on scripts) or reads files outside the .blend (a network share, another drive) goes only to computers that trust the farm's files, so it renders exactly as in Blender. The server's own computer always does; turn on **Trust this farm's files** on another computer (or `--trust-files` on Linux) to let it help with those, only for a server you trust. The render card says which computers render it and why.
+- **Workers send only frames to the server.** The server never runs anything a worker sends. It stores only the frames it asked for, under names it chooses, after checking each one is an image of the expected format. PNG frames (the default, and what the video is made from when the file renders a video) are rewritten by the app itself, so nothing on the server reads a PNG another computer crafted.
 - **The Manager is locked.** RenderRanch uses Flamenco Manager built from the official source with one small patch ([`flamenco-manager/manager-key.patch`](flamenco-manager/manager-key.patch)). It refuses every request that does not carry a random key only RenderRanch knows, so neither another program nor a web page can use its API on the server. The build comes from the RenderRanch release, made by the [release workflow](.github/workflows/release.yml) from that source.
 - **Web pages can't drive it.** The control page only answers this computer, checks the address and origin of every request, and accepts changes only as JSON. That blocks the tricks a web page could use (cross-site requests, DNS rebinding). The worker's local relay and the Linux switch refuse browsers the same way.
 - **Signed updates.** Each release's checksum list is signed, for that version, with a key that never goes to GitHub. The app refuses an update or a Manager build without a valid signature, even if the GitHub account or the build were compromised, and an old release can't be passed off as a new one.
@@ -156,8 +159,9 @@ A render farm hands work from one computer to others, so RenderRanch is built so
 
 What to keep in mind:
 
-- **The server is trusted by its workers.** Every computer that joined renders what the server sends, including Python drivers and scripts inside the `.blend` (Blender runs with `-y`, as when you open the file yourself). Render files you trust, and join only servers you control.
-- **Allow only computers you expect.** The server page names each computer that asks and its address. If one you don't know asks, click Refuse, and remove unknown computers from the list on the server page. When you join a farm on a network you don't fully trust, compare the codes.
+- **With automatic accepting on, any device on your network can join and receive the .blend files you render.** It can't run anything on the server, and you can remove it, but it sees your scenes. On a network you share with people you don't know, turn automatic accepting off.
+- **A rogue server could use a worker that joined it** to render its own files: CPU, GPU and disk time, but no programs run (unless you turned on **Trust this farm's files** for it). Blender itself reads those files, so keep Blender updated (the server picks the version). If more than one server is on the network, a worker doesn't join any by itself: you choose.
+- **Frames in other formats than PNG** (EXR, TIFF, JPEG...) are kept exactly as the worker rendered them, so a device that joined could send a crafted one. It would need a flaw in the program that opens it (Blender when it makes the video, your image viewer or compositor). Keep those programs updated, or turn automatic accepting off.
 - **Local network only.** Don't forward port 47801 from your router or expose it to networks you don't trust.
 - **Programs already running on a computer** (malware) are out of scope: they could use the farm through that computer.
 - **The Linux switch** can be used by any device it allows (`--allow` narrows it), never by web pages.

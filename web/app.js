@@ -272,7 +272,7 @@ function renderComputers(sv) {
   for (const w of ws) {
     const prog = w.progress && w.progress.active ? ` · ${esc(w.progress.label)} ${w.progress.percent >= 0 ? Math.round(w.progress.percent) + "%" : ""}` : "";
     html += `<div class="comp"><span class="dot ${esc(w.state)}"></span>
-      <div class="info"><div class="name">${esc(w.name)}${w.local ? `<span class="tag">this computer</span>` : ""}${w.os ? `<span class="tag">${esc(w.os)}</span>` : ""}</div>
+      <div class="info"><div class="name">${esc(w.name)}${w.local ? `<span class="tag">this computer</span>` : ""}${w.trusted && !w.local ? `<span class="tag" title="Renders files that run scripts or read network files">trusts files</span>` : ""}${w.os ? `<span class="tag">${esc(w.os)}</span>` : ""}</div>
       <div class="detail">${esc(stateWord(w))}${w.detail ? " · " + esc(w.detail) : ""}${prog}</div>
       ${w.device ? `<div class="detail">⚙️ ${esc(w.device)}</div>` : ""}</div>
       <div class="count">${w.frames_done ? `${w.frames_done} frames` : ""}</div></div>`;
@@ -280,7 +280,9 @@ function renderComputers(sv) {
   if (!ws.length) html = `<div class="muted">No computer is connected yet.</div>`;
   const others = ws.filter((w) => !w.local).length;
   html += `<div class="switch" style="margin-top:8px"><div class="txt"><b>This computer renders too</b><span>Turn off to keep it free while the others work.</span></div>
-    <label class="toggle"><input type="checkbox" id="tgLocal" ${S.settings.server_renders ? "checked" : ""}><i></i></label></div>`;
+    <label class="toggle"><input type="checkbox" id="tgLocal" ${S.settings.server_renders ? "checked" : ""}><i></i></label></div>
+    <div class="switch"><div class="txt"><b>Accept new computers automatically</b><span>Computers on this network that ask to join are added without a click. Turn off to allow each one yourself, so no unknown device gets your .blend files.</span></div>
+    <label class="toggle"><input type="checkbox" id="tgAccept" ${S.settings.auto_accept ? "checked" : ""}><i></i></label></div>`;
   const reqs = sv.requests || [];
   const reqHTML = reqs.map((q) => `<div class="banner info" style="margin:0 0 10px"><b>🙋 ${esc(q.name)}</b> <span class="muted">${esc(q.os)} · ${esc(q.addr)}</span> asks to join this farm.
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
@@ -296,7 +298,7 @@ function renderComputers(sv) {
   if (reqs.length) for (const x of sv.join_warnings || []) warns.push(`The device at ${x.addr} started ${x.count} join requests without finishing them. Compare the codes before you allow anything.`);
   html = warns.map((t) => `<div class="err" style="margin:0 0 10px">${esc(t)}</div>`).join("") + reqHTML + html;
   if (!others && !reqs.length) {
-    html += `<div class="muted small" style="margin-top:10px">To add a computer, open RenderRanch on it and choose <b>Worker</b>: it asks to join, and you click <b>Allow</b> here.
+    html += `<div class="muted small" style="margin-top:10px">To add a computer, open RenderRanch on it and choose <b>Worker</b>: it joins this farm${S.settings.auto_accept ? "" : " once you click <b>Allow</b> here"}.
       On Windows, allow the app when the firewall asks (private networks).${(sv.addresses || []).length ? ` This server's address: <b>${esc(sv.addresses[0])}</b>.` : ""}</div>`;
   }
   const paired = (sv.paired || []).filter((p) => !p.local);
@@ -307,6 +309,7 @@ function renderComputers(sv) {
   }
   setHTML($("#compList"), html, () => {
     $("#tgLocal").onchange = (e) => act(() => api("/api/settings", { server_renders: e.target.checked }));
+    $("#tgAccept").onchange = (e) => act(() => api("/api/settings", { auto_accept: e.target.checked }));
     $("#compList").querySelectorAll("[data-allow],[data-refuse]").forEach((b) => {
       const allow = !!b.dataset.allow;
       b.onclick = () => act(async () => {
@@ -412,6 +415,14 @@ function renderJob(el, j) {
   let msgs = "";
   if (j.error && (j.status === "failed")) msgs += `<div class="err">${esc(j.error)}</div>`;
   const warns = (info.warnings || []);
+  if (info.needs_trust && ["ready", "rendering", "paused"].includes(j.status)) {
+    const ws = ((S.server && S.server.workers) || []).filter((w) => w.trusted);
+    const on = ws.filter((w) => w.state !== "paused").map((w) => w.local ? "this computer" : w.name);
+    const why = (info.trust_reasons || []).join(" and ");
+    msgs += `<div class="${on.length ? "warn" : "err"}"><b>Rendered only by computers that trust this farm's files</b>, because ${esc(why)}.
+      ${on.length ? `Rendering it: ${esc(on.join(", "))}.` : "No such computer is rendering now, so this render waits."}
+      To let another computer help, turn on <b>Trust this farm's files</b> on it.</div>`;
+  }
   if (warns.length && (j.status === "ready" || j.status === "failed")) msgs += `<div class="warn"><b>Good to know</b><ul>${warns.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></div>`;
   setHTML($(".msgs", el), msgs);
 
@@ -507,7 +518,9 @@ function renderWorker() {
   setHTML($("#wSwitches"), `
     ${sw("worker_enabled", "Take part in renders", "Turn off to keep this computer for yourself. Frames it was rendering go to the others.", st.worker_enabled)}
     ${sw("low_priority", "Keep this computer usable", "Blender runs at low priority: your programs stay smooth, renders slow down a little while you work.", st.low_priority)}
-    ${sw("use_gpu", "Use the graphics card", "Much faster with Cycles on NVIDIA, AMD and Intel Arc graphics. Turn off if the GPU runs out of memory.", st.use_gpu)}`, () => {
+    ${sw("use_gpu", "Use the graphics card", "Much faster with Cycles on NVIDIA, AMD and Intel Arc graphics. Turn off if the GPU runs out of memory.", st.use_gpu)}
+    ${sw("auto_join", "Join the server automatically", "When this computer is in no farm yet, it joins the only server it finds. Turn off to choose the server yourself.", st.auto_join)}
+    ${sw("trust_files", "Trust this farm's files", "Also renders files that run Python (scripted drivers, add-on scripts) or read files outside the .blend, such as a network share, as when you open them yourself. The server gives such files only to computers where this is on. Turn on only for a server you trust.", st.trust_files)}`, () => {
     $("#wSwitches").querySelectorAll("input[data-k]").forEach((i) => {
       i.onchange = () => act(() => api("/api/settings", { [i.dataset.k]: i.checked }));
     });
