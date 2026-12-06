@@ -1,0 +1,42 @@
+diff --git a/cmd/flamenco-manager/webservice.go b/cmd/flamenco-manager/webservice.go
+index d564148..356f6a3 100644
+--- a/cmd/flamenco-manager/webservice.go
++++ b/cmd/flamenco-manager/webservice.go
+@@ -2,12 +2,14 @@ package main
+ 
+ import (
+ 	"context"
++	"crypto/subtle"
+ 	"errors"
+ 	"fmt"
+ 	"math/rand"
+ 	"net/http"
+ 	http_pprof "net/http/pprof"
+ 	"net/url"
++	"os"
+ 	"runtime/pprof"
+ 	"strings"
+ 	"time"
+@@ -58,6 +60,22 @@ func buildWebService(
+ 	// Ensure panics when serving a web request won't bring down the server.
+ 	e.Use(middleware.Recover())
+ 
++	// RenderRanch: when RR_MANAGER_KEY is set, only requests carrying that key
++	// in X-RR-Manager-Key are served. RenderRanch's own proxy adds it; anything
++	// else on the machine (another program, a web page using DNS rebinding)
++	// is refused before reaching the API.
++	if rrKey := os.Getenv("RR_MANAGER_KEY"); rrKey != "" {
++		e.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
++			return func(c echo.Context) error {
++				got := c.Request().Header.Get("X-RR-Manager-Key")
++				if subtle.ConstantTimeCompare([]byte(got), []byte(rrKey)) != 1 {
++					return c.String(http.StatusForbidden, "forbidden")
++				}
++				return next(c)
++			}
++		})
++	}
++
+ 	// For development of the web interface, to get a less predictable order of asynchronous requests.
+ 	if cliArgs.delayResponses {
+ 		e.Use(randomDelayMiddleware)

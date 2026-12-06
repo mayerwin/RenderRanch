@@ -1,0 +1,87 @@
+name: Release
+
+# Push a tag like v1.2.1 to build both binaries and publish them as a release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Version
+        id: v
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          [ "$GITHUB_REF_TYPE" = tag ] || v="0.0.0-dev"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Vet
+        run: |
+          go vet ./...
+          GOOS=windows go vet ./...
+
+      - name: Windows icon and version info
+        run: |
+          v="${{ steps.v.outputs.version }}"
+          num="${v%%-*}"
+          go run github.com/tc-hib/go-winres@v0.3.3 simply --arch amd64 \
+            --icon branding/icon-256.png --manifest cli \
+            --product-name RenderRanch --file-description "RenderRanch - easy render farm for Blender" \
+            --copyright "(c) 2026 Erwin Mayer, MIT License" \
+            --product-version "$num" --file-version "$num"
+
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          v="${{ steps.v.outputs.version }}"
+          flags="-s -w -X main.Version=$v"
+          mkdir -p dist
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$flags" -o dist/RenderRanch.exe .
+          GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "$flags" -o dist/renderranch .
+
+      - name: Flamenco Manager with RenderRanch's key check
+        # Official source of the pinned Flamenco version + flamenco-manager/manager-key.patch.
+        # Built without its web interface (RenderRanch has its own page).
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          fv=$(sed -n 's/^const flamencoVersion = "\(.*\)"/\1/p' flamenco.go)
+          git clone --depth 1 --branch "v$fv" https://projects.blender.org/studio/flamenco.git /tmp/flamenco
+          git -C /tmp/flamenco apply "$PWD/flamenco-manager/manager-key.patch"
+          hash=$(git -C /tmp/flamenco rev-parse --short HEAD)
+          pkg=projects.blender.org/studio/flamenco/internal/appinfo
+          mflags="-s -w -X $pkg.ApplicationVersion=$fv -X $pkg.ApplicationGitHash=$hash -X $pkg.ReleaseCycle=release"
+          cd /tmp/flamenco
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$mflags" -o "$GITHUB_WORKSPACE/dist/flamenco-manager-rr-windows-amd64.exe" ./cmd/flamenco-manager
+          GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "$mflags" -o "$GITHUB_WORKSPACE/dist/flamenco-manager-rr-linux-amd64" ./cmd/flamenco-manager
+
+      - name: Checksums
+        run: cd dist && sha256sum RenderRanch.exe renderranch flamenco-manager-rr-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A draft: installed copies only accept a release once the maintainer has
+          # signed SHA256SUMS.txt offline (scripts/sign-release.ps1) and published it.
+          gh release create "$GITHUB_REF_NAME" dist/* --draft \
+            --title "RenderRanch ${{ steps.v.outputs.version }}" --generate-notes
+
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type != 'tag'
+        with:
+          name: renderranch
+          path: dist/

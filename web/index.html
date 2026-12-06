@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RenderRanch · Easy render farm for Blender</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <img src="icon.svg" alt="" width="34" height="34">
+    <div>
+      <div class="title">RenderRanch</div>
+      <div class="sub" id="subtitle">Easy render farm for Blender</div>
+    </div>
+  </div>
+  <div class="top-actions" id="topActions"></div>
+</header>
+
+<main id="main">
+  <div class="loading">Starting…</div>
+</main>
+
+<div class="upd-panel" id="updPanel" hidden></div>
+<footer class="foot" id="foot"></footer>
+
+<template id="tplChoose">
+  <section class="choose">
+    <h1>What should this computer do?</h1>
+    <p class="lead">Use the <b>same app</b> on every computer. One of them is the server: it has the Blender file. The others are workers: they help render it.</p>
+    <div class="roles">
+      <button class="role" data-role="server">
+        <span class="role-icon">🖥️</span>
+        <span class="role-name">Server</span>
+        <span class="role-what">I have the animation</span>
+        <span class="role-desc">Pick a .blend file, check a few settings, press Start. Every computer helps, this one too, and you get the frames and an MP4 video here.</span>
+      </button>
+      <button class="role" data-role="worker">
+        <span class="role-icon">🤝</span>
+        <span class="role-name">Worker</span>
+        <span class="role-what">Help render</span>
+        <span class="role-desc">This computer finds the server on your network by itself, gets the right Blender, and renders frames for it. Nothing to set up.</span>
+      </button>
+    </div>
+    <label class="check remember"><input type="checkbox" id="remember"> Remember my choice and start like this next time</label>
+    <ol class="steps">
+      <li><b>Main computer:</b> open the app, choose <b>Server</b>, pick your .blend file.</li>
+      <li><b>Other computers:</b> open the app, choose <b>Worker</b>.</li>
+      <li>Press <b>Start rendering</b>. Frames and the video arrive next to your .blend file.</li>
+    </ol>
+  </section>
+</template>
+
+<script src="app.js"></script>
+</body>
+</html>
