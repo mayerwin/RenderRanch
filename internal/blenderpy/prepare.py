@@ -51,22 +51,42 @@ media_type = getattr(ims, "media_type", "")
 info["file_format"] = ims.file_format
 info["is_movie"] = media_type == "VIDEO" or ims.file_format in ("FFMPEG", "AVI_JPEG", "AVI_RAW")
 info["color_mode"] = ims.color_mode
+# The extension Blender gives this output (".exr", ".mkv"...), for formats
+# the app has no name for and for videos (the container).
+info["file_ext"] = r.file_extension
+if info["is_movie"]:
+    # Blender names the video after its container (file_extension says
+    # ".png" for videos).
+    info["file_ext"] = {"MPEG1": ".mpg", "MPEG2": ".dvd", "MPEG4": ".mp4", "AVI": ".avi", "QUICKTIME": ".mov", "DV": ".dv",
+                        "FLASH": ".flv", "MKV": ".mkv", "OGG": ".ogv", "WEBM": ".webm"}.get(getattr(r.ffmpeg, "format", ""), ".mp4")
 info["output_path"] = r.filepath
 
 samples = None
 if r.engine == "CYCLES":
     samples = scene.cycles.samples
     info["cycles_device"] = scene.cycles.device
+    info["osl"] = bool(getattr(scene.cycles, "shading_system", False))
+    c = scene.cycles
+    info["denoise"] = {
+        "on": bool(getattr(c, "use_denoising", False)) and any(vl.use and getattr(getattr(vl, "cycles", None), "use_denoising", True) for vl in scene.view_layers),
+        "denoiser": str(getattr(c, "denoiser", "")),
+        "gpu": bool(getattr(c, "denoising_use_gpu", False)),
+    }
 elif "EEVEE" in r.engine:
     samples = getattr(scene.eevee, "taa_render_samples", None)
 info["samples"] = samples
 
 has_sound = False
 se = scene.sequence_editor
-if se:
+if se and getattr(r, "use_sequencer", True):  # without it, Blender's video has no strip sound
     strips = se.strips_all if hasattr(se, "strips_all") else getattr(se, "sequences_all", [])
     has_sound = any(s.type == "SOUND" and not s.mute for s in strips)
+# Speakers are heard in Blender's video output too.
+has_sound = has_sound or any(o.type == "SPEAKER" and getattr(o.data, "sound", None) and not getattr(o.data, "muted", False) for o in scene.objects)
 info["has_sound"] = has_sound
+
+if getattr(r, "use_multiview", False):
+    info["errors"].append("The file renders in stereo 3D (Output Properties > Stereoscopy), which the farm does not support yet. Turn Stereoscopy off to render it here.")
 
 if scene.camera is None:
     info["errors"].append("The scene has no active camera, so Blender cannot render it. Set one in Blender (select a camera, Ctrl+Numpad 0) and save.")
@@ -241,6 +261,7 @@ for ob in bpy.data.objects:
 
 trees = [getattr(sc, a, None) for sc in bpy.data.scenes for a in ("node_tree", "compositing_node_group")]
 fo_local = []
+fo_out = []  # File Output folders: written, not read
 for t in trees:
     if t is None or not info["use_compositing"]:
         continue
@@ -249,12 +270,25 @@ for t in trees:
             d = getattr(n, "base_path", None) or getattr(n, "directory", "") or ""
             if outside(d):
                 ext.append(d)
+                fo_out.append(d)
             else:
                 fo_local.append(n.name)
 if fo_local:
     info["warnings"].append("File Output node '%s' saves its images on the computer that renders each frame; the farm collects only the main image." % fo_local[0])
 if ext:
     trust.append("it reads files outside the .blend (%s)" % ext[0])
+# Files read from outside that exist here: a trusted computer that cannot
+# read them (no such drive or share) hands its frames to the others instead
+# of rendering without them.
+def read_path(fp):
+    # A tiled texture: its first tile stands for the set.
+    for tok in ("<UDIM>", "<UVTILE>"):
+        if tok in fp:
+            fp = fp.replace(tok, "1001" if tok == "<UDIM>" else "u1_v1")
+    return fp if os.path.exists(fp) else ""
+
+
+info["read_paths"] = sorted({read_path(fp) for fp in ext if fp not in fo_out} - {""})[:200]
 
 py = []
 owners = []

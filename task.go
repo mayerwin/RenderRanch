@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"crypto/sha256"
@@ -38,11 +39,25 @@ type RenderOptions struct {
 	Samples              int  `json:"samples"`
 	UseGPU               bool `json:"use_gpu"`
 	ForcePNG             bool `json:"force_png"`
-	NeedsTrust           bool `json:"needs_trust"` // only computers that trust the farm's files render it
+	// ReadPaths: files outside the .blend it reads; a computer that cannot
+	// read one hands the frames back rather than render without it.
+	ReadPaths  []string `json:"read_paths,omitempty"`
+	NeedsTrust bool     `json:"needs_trust"` // only computers that trust the farm's files render it
 	// VideoPNG: the frames are not PNG but a video is wanted, so each frame
 	// also goes up as a PNG copy made here; the server builds the video from
 	// those (rewritten by Go) and never parses a worker's EXR, TIFF, JPEG...
 	VideoPNG bool `json:"video_png,omitempty"`
+	// Addons: turned on before the .blend opens (addons_enable.py), the
+	// same on every computer; AddonsSHA: those not part of Blender, packed
+	// by the server (fetched once per worker).
+	Addons    []string `json:"addons"`
+	AddonsSHA string   `json:"addons_sha,omitempty"`
+	// DenoiseMode "match": only a computer that denoises like the server's
+	// (DenoiseClass) renders; "cpu": OpenImageDenoise on the CPU everywhere.
+	DenoiseMode  string       `json:"denoise_mode,omitempty"`
+	DenoiseClass string       `json:"denoise_class,omitempty"`
+	Denoise      *DenoiseInfo `json:"denoise,omitempty"`
+	OSL          bool         `json:"osl,omitempty"`
 }
 
 // CurrentTask is written by the task runner so the worker page can say what it does.
@@ -133,7 +148,14 @@ func taskRender(server, jobID, chunk string) error {
 		return err
 	}
 	var spec TaskSpec
-	if err := getJSON(server+"/rr/api/jobs/"+jobID+"/spec", &spec, 30*time.Second); err != nil {
+	var err2 error
+	for try := 0; try < 40; try++ { // up to about 4 minutes while the server measures its computer (503)
+		if err2 = getJSON(server+"/rr/api/jobs/"+jobID+"/spec", &spec, 30*time.Second); err2 == nil || !strings.Contains(err2.Error(), "HTTP 503") {
+			break
+		}
+		time.Sleep(6 * time.Second)
+	}
+	if err := err2; err != nil {
 		return fmt.Errorf("cannot get the job from the server: %w", err)
 	}
 	blender := os.Getenv("RR_BLENDER")
@@ -141,6 +163,11 @@ func taskRender(server, jobID, chunk string) error {
 		return fmt.Errorf("RR_BLENDER is not set")
 	}
 	// The worker app picked this Blender for the server's exact version.
+	// A render keeps the version it started with: a computer that has
+	// another one hands the task back (it gets the right one first).
+	if v := os.Getenv("RR_BLENDER_VERSION"); v != "" && spec.BlenderVersion != "" && v != spec.BlenderVersion {
+		return fmt.Errorf("this render uses Blender %s and this computer has %s ready: it gets %s first", spec.BlenderVersion, v, spec.BlenderVersion)
+	}
 
 	label := blendStem(spec.Name) + ": " + taskLabel("render-"+chunk, "")
 	writeCurrent := func() {
@@ -154,16 +181,27 @@ func taskRender(server, jobID, chunk string) error {
 	if err != nil {
 		return err
 	}
-	if os.Getenv("RR_TRUST_BLEND") != "1" {
-		if spec.Options.NeedsTrust {
-			// The server gives these only to trusted computers; one whose
-			// switch was just turned off hands the task back instead of
-			// rendering it differently.
-			return errors.New("this render runs scripts or reads network files: only computers that trust this farm's files render it")
+
+	// Denoising like the server's computer ("match"): a computer that
+	// denoises on another device hands the frames back before rendering.
+	if spec.Options.DenoiseMode == "match" && spec.Options.DenoiseClass != "" && spec.Options.DenoiseClass != "none" {
+		if spec.Options.DenoiseClass == "?" {
+			fmt.Println("RR_ERROR how the server's computer denoises could not be measured: cancel this render and start it again with another Denoising choice")
+			return errors.New("handed back: the server's computer could not be measured")
 		}
-		if err := checkBlendPaths(blend); err != nil {
-			return err
+		mine := denoiseClass(myDevices(p), spec.Options.Denoise, spec.Options.UseGPU && os.Getenv("RR_GPU") != "0", spec.Options.OSL)
+		if mine != spec.Options.DenoiseClass {
+			if mine == "" {
+				mine = "a device that could not be measured"
+			}
+			fmt.Printf("RR_ERROR this computer denoises with %s, the server's computer with %s: the computers that denoise the same way render these frames\n", mine, spec.Options.DenoiseClass)
+			return fmt.Errorf("handed back: this computer denoises with %s, the server's computer with %s", mine, spec.Options.DenoiseClass)
 		}
+	}
+
+	addonsDir, err := jobAddons(p, server, spec)
+	if err != nil {
+		return err
 	}
 
 	out, err := os.MkdirTemp(p.Tmp, "frames-")
@@ -178,21 +216,25 @@ func taskRender(server, jobID, chunk string) error {
 	}
 	opts := spec.Options
 	opts.UseGPU = opts.UseGPU && os.Getenv("RR_GPU") != "0"
-	missing, err := renderFrames(p, server, jobID, spec, blend, out, scripts, frames, opts, writeCurrent, label)
-	if err != nil && opts.UseGPU && len(missing) > 0 {
-		// The GPU failed (driver, memory): render what is left on the CPU.
+	missing, blenderFailed, err := renderFrames(p, server, jobID, spec, blend, out, scripts, addonsDir, frames, opts, writeCurrent, label)
+	sameOnCPU := spec.Options.DenoiseMode != "match" || spec.Options.DenoiseClass == "" || spec.Options.DenoiseClass == "none" ||
+		denoiseClass(myDevices(p), spec.Options.Denoise, false, spec.Options.OSL) == spec.Options.DenoiseClass
+	if err != nil && blenderFailed && opts.UseGPU && len(missing) > 0 && sameOnCPU {
+		// Blender failed on the GPU (driver, memory): render what is left on
+		// the CPU. Frames that were only not sent are not rendered again.
 		fmt.Println("The GPU could not render these frames; trying again on the CPU.")
 		os.WriteFile(filepath.Join(p.Worker, "device.txt"), []byte("CPU (the GPU failed)"), 0o644)
 		opts.UseGPU = false
-		_, err = renderFrames(p, server, jobID, spec, blend, out, scripts, missing, opts, writeCurrent, label)
+		_, _, err = renderFrames(p, server, jobID, spec, blend, out, scripts, addonsDir, missing, opts, writeCurrent, label)
 	}
 	return err
 }
 
 // renderFrames runs Blender once for these frames and uploads each one as it
-// is saved. It returns the frames that did not reach the server.
-func renderFrames(p *Paths, server, jobID string, spec TaskSpec, blend, out, scripts string, frames []int,
-	opts RenderOptions, writeCurrent func(), label string) ([]int, error) {
+// is saved. It returns the frames that did not reach the server, and whether
+// Blender itself failed (rather than only the upload).
+func renderFrames(p *Paths, server, jobID string, spec TaskSpec, blend, out, scripts, addonsDir string, frames []int,
+	opts RenderOptions, writeCurrent func(), label string) ([]int, bool, error) {
 	blender := os.Getenv("RR_BLENDER")
 	optJSON, _ := json.Marshal(opts)
 	digits := spec.Digits
@@ -208,9 +250,24 @@ func renderFrames(p *Paths, server, jobID string, spec TaskSpec, blend, out, scr
 	if os.Getenv("RR_TRUST_BLEND") == "1" {
 		autoexec = "--enable-autoexec"
 	}
-	cmd := exec.Command(blender, "-b", autoexec, blend, "--python", filepath.Join(scripts, "setup_render.py"),
-		"-o", pattern, "-f", blenderFrameArg(frames))
+	// Blender's factory settings with exactly the server's add-ons (turned
+	// on before the file opens, as at Blender's start): this computer's own
+	// preferences, add-ons and startup scripts play no part.
+	args := []string{"-b", "--factory-startup"}
+	if os.Getenv("RR_LOCAL") == "1" {
+		// The server's own computer: its Blender as you use it (preferences,
+		// script folders, extension repositories), as a render there would.
+		args = []string{"-b"}
+	}
+	args = append(args, autoexec, "--python", filepath.Join(scripts, "addons_enable.py"),
+		blend, "--python", filepath.Join(scripts, "setup_render.py"), "-o", pattern, "-f", blenderFrameArg(frames))
+	cmd := exec.Command(blender, args...)
 	cmd.Env = append(os.Environ(), "RR_RENDER_OPTS="+string(optJSON))
+	if os.Getenv("RR_LOCAL") != "1" {
+		// Another computer: only the add-ons the server sent. The server's
+		// own computer keeps its add-on folders (where they all are).
+		cmd.Env = append(cmd.Env, "BLENDER_USER_SCRIPTS="+filepath.Join(addonsDir, "scripts"), "BLENDER_USER_EXTENSIONS="+filepath.Join(addonsDir, "extensions"))
+	}
 	hideWindow(cmd)
 	dieWithParent(cmd)
 	if os.Getenv("RR_LOWPRIO") == "1" {
@@ -218,12 +275,12 @@ func renderFrames(p *Paths, server, jobID string, spec TaskSpec, blend, out, scr
 	}
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return frames, err
+		return frames, true, err
 	}
 	cmd.Stderr = cmd.Stdout
 	fmt.Printf("Rendering %s on %s with Blender %s\n", label, os.Getenv("RR_WORKER"), spec.BlenderVersion)
 	if err := cmd.Start(); err != nil {
-		return frames, fmt.Errorf("cannot start Blender: %w", err)
+		return frames, true, fmt.Errorf("cannot start Blender: %w", err)
 	}
 	attachKillOnClose(cmd.Process.Pid)
 
@@ -233,6 +290,7 @@ func renderFrames(p *Paths, server, jobID string, spec TaskSpec, blend, out, scr
 	var upErr error
 	uploaded := map[int]bool{}
 	twins := map[int]bool{}
+	files := map[string]bool{} // every file Blender saved (frames and copies)
 	twinDir := filepath.Join(out, "png")
 	var wg sync.WaitGroup
 	var umu sync.Mutex
@@ -246,6 +304,9 @@ func renderFrames(p *Paths, server, jobID string, spec TaskSpec, blend, out, scr
 			}
 			n, _ := strconv.Atoi(m[1])
 			twin := filepath.Clean(filepath.Dir(f)) == filepath.Clean(twinDir)
+			umu.Lock()
+			files[f] = true
+			umu.Unlock()
 			if err := uploadFrame(server, jobID, n, f, twin); err != nil {
 				umu.Lock()
 				upErr = err
@@ -277,6 +338,7 @@ func renderFrames(p *Paths, server, jobID string, spec TaskSpec, blend, out, scr
 		}
 	}()
 
+	refused := false
 	sc := bufio.NewScanner(pipe)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	for sc.Scan() {
@@ -288,6 +350,8 @@ func renderFrames(p *Paths, server, jobID string, spec TaskSpec, blend, out, scr
 			uploads <- m[1]
 		} else if t, ok := strings.CutPrefix(line, "RR_PNG "); ok && filepath.Clean(filepath.Dir(t)) == filepath.Clean(twinDir) {
 			uploads <- t
+		} else if strings.HasPrefix(line, "RR_ERROR") {
+			refused = true // setup_render.py stopped on purpose: not a GPU problem
 		} else if strings.HasPrefix(line, "RR_DEVICE ") {
 			os.WriteFile(filepath.Join(p.Worker, "device.txt"), []byte(strings.TrimPrefix(line, "RR_DEVICE ")), 0o644)
 		}
@@ -297,11 +361,53 @@ func renderFrames(p *Paths, server, jobID string, spec TaskSpec, blend, out, scr
 	close(uploads)
 	wg.Wait()
 
+	// Frames saved but not sent (server busy, network hiccup): send them
+	// again a few times before giving the task back.
+	for try := 0; try < 3; try++ {
+		var left []string
+		for f := range files {
+			m := frameNumRe.FindStringSubmatch(f)
+			if m == nil {
+				continue
+			}
+			n, _ := strconv.Atoi(m[1])
+			twin := filepath.Clean(filepath.Dir(f)) == filepath.Clean(twinDir)
+			if (twin && !twins[n]) || (!twin && !uploaded[n]) {
+				left = append(left, f)
+			}
+		}
+		if len(left) == 0 {
+			break
+		}
+		time.Sleep(time.Duration(10*(try+1)) * time.Second)
+		for _, f := range left {
+			n, _ := strconv.Atoi(frameNumRe.FindStringSubmatch(f)[1])
+			twin := filepath.Clean(filepath.Dir(f)) == filepath.Clean(twinDir)
+			if err := uploadFrame(server, jobID, n, f, twin); err != nil {
+				upErr = err
+				continue
+			}
+			if twin {
+				twins[n] = true
+			} else {
+				uploaded[n] = true
+				fmt.Printf("Frame %d sent to the server\n", n)
+			}
+		}
+	}
+
 	var missing []int
+	blenderFailed := waitErr != nil
 	for _, f := range frames {
 		if !uploaded[f] || (opts.VideoPNG && !twins[f]) {
 			missing = append(missing, f)
+			if !fileExists(filepath.Join(out, fmt.Sprintf("frame_%0*d.%s", digits, f, spec.Ext))) {
+				blenderFailed = true // not even saved
+			}
 		}
+	}
+	if refused {
+		blenderFailed = false
 	}
 	if len(missing) > 0 {
 		reason := "Blender did not save them"
@@ -311,9 +417,92 @@ func renderFrames(p *Paths, server, jobID string, spec TaskSpec, blend, out, scr
 		if upErr != nil {
 			reason += "; upload error: " + upErr.Error()
 		}
-		return missing, fmt.Errorf("frames %s not rendered (%s)", framesToSpec(missing), reason)
+		return missing, blenderFailed, fmt.Errorf("frames %s not rendered (%s)", framesToSpec(missing), reason)
 	}
-	return nil, nil
+	return nil, false, nil
+}
+
+// myDevices is what this computer measured (devices.json, written by the
+// worker app once per Blender).
+func myDevices(p *Paths) DeviceProbe {
+	var dp DeviceProbe
+	b, _ := os.ReadFile(filepath.Join(p.Worker, "devices.json"))
+	json.Unmarshal(b, &dp)
+	return dp
+}
+
+// jobAddons returns the folder with the add-ons the server packed for this
+// render (downloaded once per worker), or an empty one.
+func jobAddons(p *Paths, server string, spec TaskSpec) (string, error) {
+	name := "addons-none"
+	if spec.Options.AddonsSHA != "" {
+		if !isHex(spec.Options.AddonsSHA) || len(spec.Options.AddonsSHA) != 64 {
+			return "", fmt.Errorf("bad add-ons checksum from the server")
+		}
+		name = "addons-" + spec.Options.AddonsSHA
+	}
+	dir := filepath.Join(p.Cache, name)
+	if spec.Options.AddonsSHA != "" && !fileExists(filepath.Join(dir, ".complete")) {
+		old, _ := filepath.Glob(filepath.Join(p.Cache, "addons-*"))
+		for _, o := range old {
+			os.RemoveAll(o)
+		}
+		zipPath := dir + ".zip"
+		fmt.Println("Downloading the add-ons of the server's Blender")
+		if err := downloadFile(server+"/rr/api/jobs/"+spec.JobID+"/addons", zipPath, spec.Options.AddonsSHA, nil, ""); err != nil {
+			return "", fmt.Errorf("cannot download the add-ons: %w", err)
+		}
+		if err := unzipSafe(zipPath, dir); err != nil {
+			return "", fmt.Errorf("cannot unpack the add-ons: %w", err)
+		}
+		os.Remove(zipPath)
+		os.WriteFile(filepath.Join(dir, ".complete"), nil, 0o644)
+	}
+	for _, d := range []string{"scripts", "extensions"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			return "", err
+		}
+	}
+	return dir, nil
+}
+
+// unzipSafe extracts a zip into dir, refusing names that leave it.
+func unzipSafe(zipPath, dir string) error {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	root, _ := filepath.Abs(dir)
+	for _, f := range zr.File {
+		dst := filepath.Join(root, filepath.FromSlash(f.Name))
+		if !strings.HasPrefix(dst, root+string(os.PathSeparator)) || strings.Contains(f.Name, "..") || f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("unexpected file name %q", f.Name)
+		}
+		if f.FileInfo().IsDir() {
+			os.MkdirAll(dst, 0o755)
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		w, err := os.Create(dst)
+		if err != nil {
+			rc.Close()
+			return err
+		}
+		_, err = io.Copy(w, rc)
+		rc.Close()
+		w.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // cachedBlend downloads the job's packed .blend once per worker.

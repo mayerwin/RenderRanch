@@ -1,19 +1,21 @@
 #!/bin/sh
 # Install RenderRanch as an on-demand worker service on Linux (systemd).
 #
-#   sudo ./install-worker.sh --user render --join [--name Garage-PC] [--server 192.168.1.20] [--allow 192.168.1.0/24] [--memory-max 24G] [--trust-files] [--binary ./renderranch]
+#   sudo ./install-worker.sh --user render --join [--name Garage-PC] [--server 192.168.1.20] [--allow 192.168.1.0/24] [--memory-max 24G] [--binary ./renderranch]
 #
-# --join asks the server to accept this computer: accepted at once when the server
-# accepts new computers automatically (the default), otherwise when you click Allow on
-# the server's page (it prints a code the page shows too, to compare if you want);
-# --server <address> helps when discovery cannot reach the server (VMs, VPNs);
-# --trust-files trusts the farm this computer joins: it also renders that server's files
-# that run Python or read network shares (use only for your own server).
-# Without --join, the worker renders for no one until you run, as that user:
-#   /opt/renderranch/renderranch join --name <name> [--server <address>]
+# --join asks the server to accept this computer during the install: click Allow on the
+# server's page (both show the same code, to compare if you want). With --server <address>
+# (needed when discovery cannot reach the server: VMs, VPNs) the worker asks by itself when
+# it first runs. Without either, join later, as that user:
+#   /opt/renderranch/worker/renderranch join [--name <name>] [--server <address>]
+# A server you install the worker for is your farm: the worker renders its files as the
+# server itself does, scripts included, and the server manages its settings.
+# (--trust-files is still accepted from older instructions: it only confirms that farm.)
 #
 # What it sets up:
-#   /opt/renderranch/renderranch          the binary
+#   /opt/renderranch/renderranch          the binary for the on/off switch (owned by root)
+#   /opt/renderranch/worker/renderranch   the worker's binary, owned by the rendering user so the
+#                                         worker installs the server's version by itself
 #   renderranch.service                   the worker (not started at boot: switch it on when needed)
 #   renderranch-switch.socket             port 47800, local network only, held by systemd itself
 #   renderranch-switch@.service           answers one on/off request and exits
@@ -72,17 +74,32 @@ case "$SERVER" in *[!A-Za-z0-9.:_-]*) echo "--server must be a host name or addr
 [ -n "$SERVER" ] && SERVER_ARG=" --server $SERVER"
 
 install -D -m 755 "$BINARY" /opt/renderranch/renderranch
+# The worker's own copy: it replaces itself with the server's version (signed
+# releases only) and systemd restarts it. The root-owned copy above runs the
+# on/off switch and is never replaced by the worker.
+install -d -m 755 -o "$USER_NAME" /opt/renderranch/worker
+install -m 755 -o "$USER_NAME" "$BINARY" /opt/renderranch/worker/renderranch
 command -v restorecon >/dev/null 2>&1 && restorecon -R /opt/renderranch || true
 
 JOINED=0
 if [ -n "$JOIN" ]; then
   # Join as the rendering user, so the pairing lands in its own data folder.
-  set -- /opt/renderranch/renderranch join
+  set -- /opt/renderranch/worker/renderranch join
   [ -n "$NAME" ] && set -- "$@" --name "$NAME"
   [ -n "$SERVER" ] && set -- "$@" --server "$SERVER"
   if runuser -u "$USER_NAME" -- "$@"; then JOINED=1; else
     echo "Joining failed (see above). The service is installed anyway; join later with:" >&2
-    echo "  sudo runuser -u $USER_NAME -- /opt/renderranch/renderranch join [--server <address>]" >&2
+    echo "  sudo runuser -u $USER_NAME -- /opt/renderranch/worker/renderranch join [--server <address>]" >&2
+  fi
+fi
+
+# Installing for a server (--server or --join) is choosing it: a farm joined
+# with an older version keeps working without a click on the worker page.
+if [ -n "$JOIN$SERVER" ]; then
+  if [ -n "$SERVER" ]; then
+    runuser -u "$USER_NAME" -- /opt/renderranch/worker/renderranch confirm --server "$SERVER" || true
+  else
+    runuser -u "$USER_NAME" -- /opt/renderranch/worker/renderranch confirm || true
   fi
 fi
 
@@ -94,7 +111,8 @@ Wants=network-online.target
 
 [Service]
 User=$USER_NAME
-ExecStart=/opt/renderranch/renderranch --role worker --service --listen 127.0.0.1:47809$NAME_ARG$SERVER_ARG$TRUST_ARG
+ExecStart=/opt/renderranch/worker/renderranch --role worker --service --listen 127.0.0.1:47809$NAME_ARG$SERVER_ARG$TRUST_ARG
+# An update exits with code 75: systemd starts the new version.
 Restart=on-failure
 RestartSec=5
 Nice=10

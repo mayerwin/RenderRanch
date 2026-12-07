@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,13 +26,81 @@ type Pairing struct {
 	Token       string    `json:"token"`
 	Since       time.Time `json:"since"`
 	LastAddr    string    `json:"last_addr,omitempty"` // where it answered last
+	// Confirmed: this computer chose this farm (picked it on its page, ran
+	// "renderranch join", or was installed for its address). A chosen farm
+	// is trusted: its files render as on its own computer, scripts
+	// included. Pairings made by 1.3.2 and older (joined automatically)
+	// wait for a click on the worker page.
+	Confirmed bool `json:"confirmed"`
+	// New: made by 1.3.3 or newer (never confirmed by the 1.3.2 migration).
+	New bool `json:"new,omitempty"`
+
+	pinned bool // (not saved) found at the address this computer was installed for
+}
+
+// sameHost: the two addresses (host or host:port, names or IPs) reach the
+// same machine.
+func sameHost(a, b string) bool {
+	host := func(x string) string {
+		if h, _, err := net.SplitHostPort(x); err == nil {
+			return h
+		}
+		return x
+	}
+	ha, hb := host(a), host(b)
+	if ha == "" || hb == "" {
+		return false
+	}
+	if strings.EqualFold(ha, hb) {
+		return true
+	}
+	ips := func(h string) []string {
+		if net.ParseIP(h) != nil {
+			return []string{h}
+		}
+		res, _ := net.LookupHost(h)
+		return res
+	}
+	for _, x := range ips(ha) {
+		for _, y := range ips(hb) {
+			if net.ParseIP(x).Equal(net.ParseIP(y)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// confirmedPairings are the farms this computer works for.
+func confirmedPairings(p *Paths) []Pairing {
+	var res []Pairing
+	for _, x := range loadPairings(p) {
+		if x.Confirmed {
+			res = append(res, x)
+		}
+	}
+	return res
+}
+
+// confirmPairing marks a farm as chosen by this computer.
+func confirmPairing(p *Paths, serverID string) bool {
+	for _, x := range loadPairings(p) {
+		if x.ServerID == serverID {
+			x.Confirmed = true
+			savePairing(p, x)
+			return true
+		}
+	}
+	return false
 }
 
 // FarmView is what the page sees of a pairing (never the token).
 type FarmView struct {
-	ServerID string    `json:"server_id"`
-	Name     string    `json:"name"`
-	Since    time.Time `json:"since"`
+	ServerID  string    `json:"server_id"`
+	Name      string    `json:"name"`
+	Since     time.Time `json:"since"`
+	Confirmed bool      `json:"confirmed"`
+	Current   bool      `json:"current"` // the farm it works for right now
 }
 
 var pairMu sync.Mutex
@@ -102,7 +171,9 @@ func farmPost(addr, fp, path string, in, out any) (int, error) {
 // Allow click on its page (see security.go). onCode receives the code both
 // pages show. It stops when the server answers, after joinAskTTL, or when
 // cancel closes.
-func askToJoin(p *Paths, f Found, onCode func(string), cancel <-chan struct{}) (string, error) {
+// confirmed: this computer chose this server (a click, "renderranch join",
+// or the address it was installed for); otherwise the farm waits for that.
+func askToJoin(p *Paths, f Found, confirmed bool, onCode func(string), cancel <-chan struct{}) (string, error) {
 	fp := f.Hello.Fingerprint
 	if len(fp) != 64 || !isHex(fp) || !isHex(f.Hello.ServerID) {
 		return "", errors.New("unexpected server identity")
@@ -170,7 +241,7 @@ func askToJoin(p *Paths, f Found, onCode func(string), cancel <-chan struct{}) (
 				return "", errJoinCancelled
 			default:
 			}
-			pr := Pairing{ServerID: f.Hello.ServerID, Name: cleanName(f.Hello.Name), Fingerprint: fp, Token: st.Token, Since: time.Now(), LastAddr: f.Addr}
+			pr := Pairing{ServerID: f.Hello.ServerID, Name: cleanName(f.Hello.Name), Fingerprint: fp, Token: st.Token, Since: time.Now(), LastAddr: f.Addr, Confirmed: confirmed, New: true}
 			if err := savePairing(p, pr); err != nil {
 				return "", err
 			}
@@ -211,6 +282,45 @@ func findJoinable(manualAddr string) []Found {
 // runJoinCommand: "renderranch join [--server ADDR] [--name NAME] [--data DIR]",
 // used on headless Linux workers: it asks the server to accept this
 // computer and waits until someone clicks Allow on the server page.
+// runConfirmCommand: "renderranch confirm [--data DIR]" keeps this computer
+// working for the farms it joined with an older version (headless workers:
+// the same as the click on the worker page).
+func runConfirmCommand(args []string) int {
+	var data, server string
+	for i := 0; i < len(args); i++ {
+		if (args[i] == "--data" || args[i] == "--server") && i+1 < len(args) {
+			if args[i] == "--data" {
+				data = args[i+1]
+			} else {
+				server = args[i+1]
+			}
+			i++
+			continue
+		}
+		fmt.Println("usage: renderranch confirm [--server ADDRESS] [--data DIR]")
+		return 2
+	}
+	p, err := newPaths(data)
+	if err != nil {
+		fmt.Println("error:", err)
+		return 1
+	}
+	n := 0
+	for _, x := range loadPairings(p) {
+		// Unscoped: only farms joined with 1.3.2 or older (a rejoin made by
+		// this version waits for a click, or for the address it is at).
+		if !x.Confirmed && ((server == "" && !x.New) || (server != "" && sameHost(x.LastAddr, server))) {
+			confirmPairing(p, x.ServerID)
+			fmt.Printf("this computer keeps working for %s\n", x.Name)
+			n++
+		}
+	}
+	if n == 0 {
+		fmt.Println("nothing to confirm")
+	}
+	return 0
+}
+
 func runJoinCommand(args []string) int {
 	var data, server string
 	for i := 0; i < len(args); i++ {
@@ -273,7 +383,7 @@ func runJoinCommand(args []string) int {
 		return 1
 	}
 	f := found[0]
-	name, err := askToJoin(p, f, func(code string) {
+	name, err := askToJoin(p, f, true, func(code string) {
 		fmt.Printf("Asking %q (%s) to accept this computer as %q.\n", cleanName(f.Hello.Name), f.Addr, hostname())
 		fmt.Printf("On the server's page, click Allow. Optional check: it shows the code %s.\n", code)
 		fmt.Println("Waiting (up to 10 minutes)...")

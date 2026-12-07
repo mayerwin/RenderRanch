@@ -1,8 +1,8 @@
 # RenderRanch: applies the job's settings before Blender renders.
 #
 # Run by the worker as:
-#   blender -b --disable-autoexec job.blend --python setup_render.py -o <dir>/frame_##### -f 1..5
-# (--enable-autoexec when this computer trusts the farm's files, RR_TRUST_BLEND=1)
+#   blender -b --factory-startup --enable-autoexec --python addons_enable.py job.blend
+#           --python setup_render.py -o <dir>/frame_##### -f 1..5
 # Options come from the RR_RENDER_OPTS environment variable (JSON).
 import bpy
 import json
@@ -19,11 +19,16 @@ if opts.get("resolution_percentage"):
 ims = r.image_settings
 is_movie = getattr(ims, "media_type", "") == "VIDEO" or ims.file_format in ("FFMPEG", "AVI_JPEG", "AVI_RAW")
 if is_movie or opts.get("force_png"):
+    # Frames for a video: lossless PNG with the video's colour mode, and
+    # 16 bits when the video has more than 8, so the server's encoder gets
+    # what Blender's own video writer would (colour management included:
+    # the output's settings stay as they are).
+    mode, depth = ims.color_mode, str(ims.color_depth)
     if hasattr(ims, "media_type"):
         ims.media_type = "IMAGE"
     ims.file_format = "PNG"
-    ims.color_mode = "RGBA" if r.film_transparent else "RGB"
-    ims.color_depth = "8"
+    ims.color_mode = mode if mode in ("BW", "RGB", "RGBA") else "RGB"
+    ims.color_depth = "8" if depth in ("", "8") else "16"
     ims.compression = 15
 r.use_file_extension = True
 r.use_overwrite = True
@@ -31,13 +36,18 @@ r.use_placeholder = False
 
 samples = opts.get("samples")
 device_note = "CPU"
+chosen_backend = ""
 if r.engine == "CYCLES":
     if samples:
         scene.cycles.samples = int(samples)
     if opts.get("use_gpu", True):
         prefs = bpy.context.preferences.addons["cycles"].preferences
         chosen = None
-        for backend in ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL"):
+        chosen_backend = ""
+        # Open Shading Language runs on the CPU and on OptiX only: elsewhere
+        # Blender would render those shaders differently.
+        osl = bool(getattr(scene.cycles, "shading_system", False))
+        for backend in (("OPTIX",) if osl else ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL")):
             try:
                 prefs.compute_device_type = backend
             except TypeError:
@@ -51,6 +61,7 @@ if r.engine == "CYCLES":
                 for d in prefs.devices:
                     d.use = d.type == backend
                 chosen = backend + ": " + ", ".join(d.name for d in gpus)
+                chosen_backend = backend
                 if backend == "ONEAPI" and hasattr(prefs, "use_oneapirt"):
                     # Intel hardware ray tracing needs an extra driver package on
                     # Linux (intel-level-zero-gpu-raytracing); without it Cycles
@@ -74,103 +85,71 @@ elif "EEVEE" in r.engine:
     if samples:
         scene.eevee.taa_render_samples = int(samples)
 
+# Denoising: computers with different graphics cards denoise differently.
+# The server's card offers the choice: only computers that denoise like the
+# server's ("match", checked by the task runner before Blender starts), or
+# OpenImageDenoise on the CPU everywhere ("cpu", set here).
+if r.engine == "CYCLES":
+    c = scene.cycles
+    mode = opts.get("denoise_mode")
+    if mode == "cpu":
+        c.denoiser = "OPENIMAGEDENOISE"
+        if hasattr(c, "denoising_use_gpu"):
+            c.denoising_use_gpu = False
+
 threads = opts.get("threads")
 if threads:
     r.threads_mode = "FIXED"
     r.threads = int(threads)
 
-# A file from another computer may only produce the frames: nothing else it
-# could write on this computer (File Output nodes, fluid caches pointed at
-# any folder) goes anywhere but a scratch folder. Skipped when this
-# computer trusts the farm's files (the server's own worker, or "Trust this
-# farm's files"), so those renders keep their extra outputs.
-if os.environ.get("RR_TRUST_BLEND") != "1":
-    import tempfile
-    scratch = tempfile.mkdtemp(prefix="rr-")
-    trees, seen = [], set()
-    owners = list(bpy.data.materials) + list(bpy.data.worlds) + list(bpy.data.lights) + list(bpy.data.textures) + list(bpy.data.linestyles)
-    for t in list(bpy.data.node_groups) + [getattr(s, attr, None) for s in bpy.data.scenes for attr in ("node_tree", "compositing_node_group")] + [getattr(o, "node_tree", None) for o in owners]:
-        if t is not None and t.as_pointer() not in seen:
-            seen.add(t.as_pointer())
-            trees.append(t)
-    for t in trees:
-        for n in t.nodes:
-            if n.bl_idname == "CompositorNodeOutputFile":
-                n.mute = True
-    # External files the server could not pack point at the server's disk:
-    # on this computer such a path could only reach this computer's own
-    # files or a network share, so they are not read.
-    def network(fp):
-        # Windows reads two leading separators (\\, \/, /\) as a network
-        # path; Blender reads only "//" as "next to the .blend".
-        return len(fp) > 2 and fp[0] in "\\/" and fp[1] in "\\/" and not fp.startswith("//")
-
-    def outside(fp):
-        if not fp or fp.startswith("//"):
-            return False
-        return os.path.isabs(fp) or network(fp)
-
-    def blank(obj, attr="filepath"):
-        try:
-            if outside(getattr(obj, attr, "") or ""):
-                setattr(obj, attr, "")
-        except Exception:
-            pass
-
-    for coll in ("images", "movieclips", "sounds", "volumes", "cache_files", "fonts"):
-        for idb in getattr(bpy.data, coll, []):
-            if getattr(idb, "packed_file", None) is None and not getattr(idb, "packed_files", None):
-                blank(idb)
-    for t in trees:
-        for n in t.nodes:
-            if n.bl_idname in ("ShaderNodeTexIES", "ShaderNodeScript"):
-                blank(n)
-    for ob in bpy.data.objects:
-        for md in ob.modifiers:
-            if md.type == "OCEAN":
-                blank(md)
-            pcs = [getattr(md, "point_cache", None)]
-            if md.type == "PARTICLE_SYSTEM":
-                pcs.append(md.particle_system.point_cache)
-            for pc in pcs:
-                if pc is not None and getattr(pc, "use_external", False):
-                    blank(pc)
-    # Last check, over every path Blender knows: a network path left anywhere
-    # stops this render before Blender reads it.
-    left = [fp for fp in bpy.utils.blend_paths(absolute=False, packed=False, local=False) if network(fp)]
-    if left:
-        print("RR_ERROR the .blend file refers to a network path (%s): not rendering it" % left[0], flush=True)
+# Files outside the .blend the server reads: a computer that cannot reach
+# one (another drive letter, a share it has no access to) would render
+# without it, so it hands these frames to the others.
+for fp in opts.get("read_paths") or []:
+    if not os.path.exists(fp):
+        print("RR_ERROR this computer cannot read %s, which the file uses: the other computers render these frames" % fp, flush=True)
         sys.stdout.flush()
         os._exit(3)
-    for ob in bpy.data.objects:
-        for md in ob.modifiers:
-            if md.type == "FLUID" and getattr(md, "fluid_type", "") == "DOMAIN":
-                try:
-                    md.domain_settings.cache_directory = scratch
-                except Exception:
-                    pass
 
 # A PNG copy of each frame for the video, when the frames are not PNG: the
 # server builds the video from these and never opens the other formats.
-# Made here from the frame just written, with the scene's colour settings for
-# float formats (EXR, HDR) and as-is for display-ready ones (JPEG, TIFF...).
+# The frames themselves are untouched. The copy is made here from the frame
+# just written: float formats (EXR, HDR) get the scene's colour management,
+# as Blender shows the render and writes it to a video; display-ready ones
+# (JPEG, TIFF...) already have it and are copied unchanged.
 if opts.get("video_png"):
+    floats = ims.file_format in ("OPEN_EXR", "OPEN_EXR_MULTILAYER", "HDR")
+    # The colour space the frames are written in (an output override can
+    # save EXR in another linear space than the scene's).
+    frame_space = ""
+    if floats and getattr(ims, "color_management", "") == "OVERRIDE" and getattr(ims, "has_linear_colorspace", False):
+        frame_space = ims.linear_colorspace_settings.name
     # A copy of the scene carries every colour setting (view transform,
     # look, exposure, gamma, white balance, curves, display).
     tw = scene.copy()
     tw.name = "rr_png"
-    if ims.file_format not in ("OPEN_EXR", "OPEN_EXR_MULTILAYER", "HDR"):
-        # Display-ready frames already have the view applied: copy as-is.
+    tims = tw.render.image_settings
+    if hasattr(tims, "media_type"):
+        tims.media_type = "IMAGE"
+    tims.file_format = "PNG"
+    tims.color_depth = "8"
+    tims.color_mode = "RGBA" if ims.color_mode == "RGBA" else "RGB"
+    if hasattr(tims, "color_management"):
+        tims.color_management = "FOLLOW_SCENE"
+    if not floats:
+        # Display-ready: the pixels pass through unchanged.
+        frame_space = "sRGB"
         vs = tw.view_settings
+        try:
+            tw.display_settings.display_device = "sRGB"
+        except Exception:
+            pass
         vs.view_transform = "Standard"
         vs.look = "None"
         vs.exposure, vs.gamma = 0.0, 1.0
         vs.use_curve_mapping = False
         if hasattr(vs, "use_white_balance"):
             vs.use_white_balance = False
-    tw.render.image_settings.file_format = "PNG"
-    tw.render.image_settings.color_depth = "8"
-    tw.render.image_settings.color_mode = "RGBA" if r.film_transparent else "RGB"
 
     def rr_png_copy(sc, *args):
         # The output folder (-o) is known only now: it comes after this
@@ -181,6 +160,11 @@ if opts.get("video_png"):
         try:
             os.makedirs(twin_dir, exist_ok=True)
             img = bpy.data.images.load(src, check_existing=False)
+            if frame_space:
+                try:
+                    img.colorspace_settings.name = frame_space
+                except Exception:
+                    pass
             img.save_render(dst, scene=tw)
             bpy.data.images.remove(img)
             print("RR_PNG " + dst, flush=True)

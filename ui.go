@@ -120,29 +120,14 @@ func (a *App) serveUI() error {
 			fail(w, err)
 			return
 		}
-		if v, ok := in["trust_files"].(bool); ok {
-			// Trust is given to the farm this computer works for, not to
-			// every server: forgetting that farm takes it back.
-			sid := ""
-			if wk := a.Worker(); wk != nil {
-				sid = wk.ServerID()
-			}
-			if sid == "" && v {
-				fail(w, errors.New("join a farm first: trust is given to the farm this computer works for"))
-				return
-			}
-			a.updateSettings(func(s *Settings) {
-				s.TrustFiles, s.TrustNext = false, false
-				if sid != "" {
-					s.setTrust(sid, v)
-				}
-			})
-		}
 		a.updateSettings(func(s *Settings) {
 			for k, v := range in {
 				switch k {
 				case "worker_enabled":
 					s.WorkerEnabled, _ = v.(bool)
+					if s.WorkerEnabled {
+						s.FarmOff = nil // turned on here: for every farm
+					}
 				case "low_priority":
 					s.LowPriority, _ = v.(bool)
 				case "use_gpu":
@@ -155,10 +140,6 @@ func (a *App) serveUI() error {
 					s.RememberRole, _ = v.(bool)
 				case "auto_update":
 					s.AutoUpdate, _ = v.(bool)
-				case "auto_join":
-					s.AutoJoin, _ = v.(bool)
-				case "auto_accept":
-					s.AutoAccept, _ = v.(bool)
 				case "update_check":
 					if p, _ := v.(string); p == "daily" || p == "weekly" || p == "monthly" || p == "never" {
 						s.UpdateCheck = p
@@ -312,32 +293,36 @@ func (a *App) serveUI() error {
 		}
 		writeJSON(w, 200, map[string]string{"name": name})
 	})
-	mux.HandleFunc("/api/server/ask-trust", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/server/worker-settings", func(w http.ResponseWriter, r *http.Request) {
 		s := srv(w)
 		if s == nil {
 			return
 		}
 		var in struct {
-			ID string `json:"id"`
+			Name string `json:"name"`
+			RemoteSettings
 		}
 		if err := readJSON(r, &in); err != nil {
 			fail(w, err)
 			return
 		}
-		if err := s.AskTrust(in.ID); err != nil {
+		if err := s.SetWorkerSettings(in.Name, in.RemoteSettings); err != nil {
 			fail(w, err)
 			return
 		}
 		ok(w)
 	})
-	mux.HandleFunc("/api/worker/trust-ask-dismiss", func(w http.ResponseWriter, r *http.Request) {
-		var in struct{}
+	mux.HandleFunc("/api/worker/confirm", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ServerID string `json:"server_id"`
+		}
 		if err := readJSON(r, &in); err != nil {
 			fail(w, err)
 			return
 		}
-		if wk := a.Worker(); wk != nil {
-			wk.DismissTrustAsk()
+		if !confirmPairing(a.paths, in.ServerID) {
+			fail(w, errors.New("this farm is no longer in the list"))
+			return
 		}
 		ok(w)
 	})
@@ -392,7 +377,6 @@ func (a *App) serveUI() error {
 			return
 		}
 		forgetPairing(a.paths, in.ServerID)
-		a.updateSettings(func(s *Settings) { s.setTrust(in.ServerID, false) })
 		if wk := a.Worker(); wk != nil {
 			wk.stopFlamenco()
 		}

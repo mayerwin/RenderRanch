@@ -32,7 +32,7 @@ const (
 	appName      = "RenderRanch"
 	uiPort       = 47800 // local web UI (127.0.0.1 unless --listen says otherwise)
 	farmPort     = 47801 // server: LAN port for workers (TCP) and discovery (UDP)
-	protoVersion = 4     // bumped when server and worker stop understanding each other (3: TLS + pinned identities, 4: trusted-only renders)
+	protoVersion = 5     // bumped when server and worker stop understanding each other (3: TLS + pinned identities, 4: trusted-only renders, 5: chosen farms trusted, add-ons, denoising)
 )
 
 func main() {
@@ -40,6 +40,9 @@ func main() {
 	// That copy must never start the app itself (it would open a browser tab per task).
 	if strings.HasPrefix(strings.ToLower(filepath.Base(os.Args[0])), "rr-task") {
 		os.Exit(runTask(os.Args[1:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "confirm" {
+		os.Exit(runConfirmCommand(os.Args[2:]))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "join" {
 		os.Exit(runJoinCommand(os.Args[2:]))
@@ -60,7 +63,7 @@ func main() {
 	noBrowser := flag.Bool("no-browser", false, "do not open the control page in the browser")
 	afterUpdate := flag.Bool("after-update", false, "internal: started by the updater")
 	flag.StringVar(&computerName, "name", "", "name shown for this computer (default: its hostname)")
-	trustFiles := flag.Bool("trust-files", false, "worker: trust the files of the farm this computer joins (or has joined): it also renders files that run Python or read network shares; only for a server you trust")
+	trustFiles := flag.Bool("trust-files", false, "worker (kept for older install scripts): confirm the farm this computer joined, like \"renderranch confirm\"")
 	flag.Parse()
 	if flag.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "unexpected arguments: %v (see --help)\n", flag.Args())
@@ -114,13 +117,9 @@ func main() {
 		app.settings.ServerAddress = *serverAddr
 	}
 	if *trustFiles {
-		// Applied once, to the first farm worked for: a later start with the
-		// same flag (a service's command line) never trusts another server.
-		app.updateSettings(func(st *Settings) {
-			if !st.TrustFlagUsed {
-				st.TrustNext = true
-			}
-		})
+		// Trust the farm this computer works for (a service's command line:
+		// on every start, so a reinstalled server is trusted again too).
+		app.updateSettings(func(st *Settings) { st.TrustNext = true })
 	}
 
 	switch *role {

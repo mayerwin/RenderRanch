@@ -1,0 +1,22 @@
+diff --git a/internal/manager/api_impl/worker_task_updates.go b/internal/manager/api_impl/worker_task_updates.go
+index 1e197d1..015ad61 100644
+--- a/internal/manager/api_impl/worker_task_updates.go
++++ b/internal/manager/api_impl/worker_task_updates.go
+@@ -263,12 +263,11 @@ func (f *Flamenco) onTaskFailed(
+ 		return err
+ 	}
+ 
+-	// If number of workers capable of running the failed task again is "1",
+-	// that means we have no worker besides the one that actually failed the task.
+-	// Because at this point in code the worker hasn't been registered as failing this task yet,
+-	// and thus it is still counted.
+-	// In such condition we should just fail the job itself.
+-	if numWorkers <= 1 {
++	// RenderRanch: this worker was added to the task's failure list above
++	// (AddWorkerToTaskFailedList), so it is no longer counted: the job fails
++	// only when no other worker is left. "<= 1" failed the whole job of a
++	// two-computer farm at the first failed task.
++	if numWorkers == 0 {
+ 		return f.failJobAfterCatastroficTaskFailure(ctx, logger, worker, jobUUID, task)
+ 	}
+ 	return f.softFailTask(ctx, logger, worker, jobUUID, task, numFailed)

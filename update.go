@@ -155,6 +155,9 @@ func (a *App) updateLoop() {
 }
 
 func (a *App) maybeAutoInstall() {
+	if w := a.Worker(); w != nil && w.ServerID() != "" {
+		return // in a farm, a worker installs the server's version (followServer)
+	}
 	u := currentUpdate()
 	if !u.Available || !a.Settings().AutoUpdate || !u.CanInstall || u.Installing {
 		return
@@ -270,10 +273,79 @@ func (a *App) installUpdate() error {
 	if !u.Available {
 		return errors.New("no newer version")
 	}
+	tag := u.Tag
+	if tag == "" {
+		tag = "v" + u.Latest
+	}
+	return a.installTagLocked(tag, u.Latest)
+}
+
+// The first version that follows its server's version: a worker never
+// installs an older one (it could not follow the server any more).
+const minFollowVersion = "1.3.3"
+
+var (
+	followMu     sync.Mutex
+	followTried  = map[string]time.Time{}
+	followFailed = map[string]bool{}
+	semverRe     = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+)
+
+// followServer installs the version its server runs, so that the whole
+// farm runs the same app (and the same Blender scripts): newer or older.
+// needed: this computer cannot work for the server until then (protocol
+// change); otherwise it waits until no render runs, and only with
+// automatic updates on. It returns true when it installs (or tries to).
+func (a *App) followServer(ver string, needed bool) bool {
+	ver = strings.TrimPrefix(strings.TrimSpace(ver), "v")
+	cur := strings.TrimPrefix(Version, "v")
+	if !semverRe.MatchString(ver) || !semverRe.MatchString(cur) || ver == cur || compareVersions(ver, minFollowVersion) < 0 {
+		return false
+	}
+	if !needed && (!a.Settings().AutoUpdate || a.busyRendering()) {
+		return false
+	}
+	if canSelfUpdateCached() != nil {
+		return false
+	}
+	if u := currentUpdate(); u.Installing || u.restarting {
+		return true
+	}
+	followMu.Lock()
+	if time.Since(followTried[ver]) < 30*time.Minute && followFailed[ver] {
+		followMu.Unlock()
+		return false // the last try failed: say so (and try again later)
+	}
+	recent := time.Since(followTried[ver]) < 30*time.Minute
+	if !recent {
+		followTried[ver] = time.Now()
+	}
+	followMu.Unlock()
+	if !recent {
+		log.Printf("update: the server runs version %s: installing it (this is %s)", ver, cur)
+		go func() {
+			installMu.Lock()
+			defer installMu.Unlock()
+			err := a.installTagLocked("v"+ver, ver)
+			followMu.Lock()
+			followFailed[ver] = err != nil
+			followMu.Unlock()
+			if err != nil {
+				log.Printf("update: %v", err)
+			}
+		}()
+	}
+	return true
+}
+
+// installTagLocked installs the release with this tag (installMu held).
+func (a *App) installTagLocked(tag, latest string) error {
+	if u := currentUpdate(); u.restarting || u.Installing {
+		return nil
+	}
 	if err := canSelfUpdate(); err != nil {
 		return err
 	}
-	latest := u.Latest
 	setUpdate(func(u *UpdateInfo) {
 		u.Installing, u.Waiting, u.Error, u.Status = true, false, "", "Downloading version "+latest
 	})
@@ -287,10 +359,6 @@ func (a *App) installUpdate() error {
 	}
 	if real, err := filepath.EvalSymlinks(self); err == nil {
 		self = real
-	}
-	tag := u.Tag
-	if tag == "" {
-		tag = "v" + latest
 	}
 	sums, err := signedSums(tag)
 	if err != nil {
@@ -344,6 +412,13 @@ func (a *App) restart(exe string) error {
 	}
 	if a.service {
 		args = append(args, "--service")
+		if runtime.GOOS == "linux" && os.Getenv("INVOCATION_ID") != "" && os.Getppid() == 1 {
+			// A systemd service: exit with a failure code and systemd starts
+			// the new executable (Restart=on-failure). A child started here
+			// would be stopped with this process's group.
+			a.shutdown()
+			os.Exit(75)
+		}
 	}
 	if computerName != "" {
 		args = append(args, "--name", computerName)

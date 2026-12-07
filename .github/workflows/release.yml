@@ -52,7 +52,8 @@ jobs:
           GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "$flags" -o dist/renderranch .
 
       - name: Flamenco Manager with RenderRanch's key check
-        # Official source of the pinned Flamenco version + flamenco-manager/manager-key.patch.
+        # Official source of the pinned Flamenco version + flamenco-manager/*.patch (the key
+        # check, and a job no longer failing at the first failed task of a two-computer farm).
         # Built without its web interface (RenderRanch has its own page).
         env:
           CGO_ENABLED: "0"
@@ -60,6 +61,7 @@ jobs:
           fv=$(sed -n 's/^const flamencoVersion = "\(.*\)"/\1/p' flamenco.go)
           git clone --depth 1 --branch "v$fv" https://projects.blender.org/studio/flamenco.git /tmp/flamenco
           git -C /tmp/flamenco apply "$PWD/flamenco-manager/manager-key.patch"
+          git -C /tmp/flamenco apply "$PWD/flamenco-manager/task-failure.patch"
           hash=$(git -C /tmp/flamenco rev-parse --short HEAD)
           pkg=projects.blender.org/studio/flamenco/internal/appinfo
           mflags="-s -w -X $pkg.ApplicationVersion=$fv -X $pkg.ApplicationGitHash=$hash -X $pkg.ReleaseCycle=release"

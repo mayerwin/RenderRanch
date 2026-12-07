@@ -272,17 +272,16 @@ function renderComputers(sv) {
   for (const w of ws) {
     const prog = w.progress && w.progress.active ? ` · ${esc(w.progress.label)} ${w.progress.percent >= 0 ? Math.round(w.progress.percent) + "%" : ""}` : "";
     html += `<div class="comp"><span class="dot ${esc(w.state)}"></span>
-      <div class="info"><div class="name">${esc(w.name)}${w.local ? `<span class="tag">this computer</span>` : ""}${w.trusted && !w.local ? `<span class="tag" title="Renders files that run scripts or read network files">trusts files</span>` : ""}${w.os ? `<span class="tag">${esc(w.os)}</span>` : ""}</div>
+      <div class="info"><div class="name">${esc(w.name)}${w.local ? `<span class="tag">this computer</span>` : ""}${w.os ? `<span class="tag">${esc(w.os)}</span>` : ""}${w.version && w.version !== S.version ? `<span class="tag" title="It installs this server's version by itself">v${esc(w.version)}</span>` : ""}</div>
       <div class="detail">${esc(stateWord(w))}${w.detail ? " · " + esc(w.detail) : ""}${prog}</div>
-      ${w.device ? `<div class="detail">⚙️ ${esc(w.device)}</div>` : ""}</div>
+      ${w.device ? `<div class="detail">⚙️ ${esc(w.device)}</div>` : ""}${remoteSettings(w)}</div>
       <div class="count">${w.frames_done ? `${w.frames_done} frames` : ""}</div></div>`;
   }
   if (!ws.length) html = `<div class="muted">No computer is connected yet.</div>`;
   const others = ws.filter((w) => !w.local).length;
   html += `<div class="switch" style="margin-top:8px"><div class="txt"><b>This computer renders too</b><span>Turn off to keep it free while the others work.</span></div>
     <label class="toggle"><input type="checkbox" id="tgLocal" ${S.settings.server_renders ? "checked" : ""}><i></i></label></div>
-    <div class="switch"><div class="txt"><b>Accept new computers automatically</b><span>Computers on this network that ask to join are added without a click. Turn off to allow each one yourself, so no unknown device gets your .blend files.</span></div>
-    <label class="toggle"><input type="checkbox" id="tgAccept" ${S.settings.auto_accept ? "checked" : ""}><i></i></label></div>`;
+`;
   const reqs = sv.requests || [];
   const reqHTML = reqs.map((q) => `<div class="banner info" style="margin:0 0 10px"><b>🙋 ${esc(q.name)}</b> <span class="muted">${esc(q.os)} · ${esc(q.addr)}</span> asks to join this farm.
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
@@ -298,7 +297,7 @@ function renderComputers(sv) {
   if (reqs.length) for (const x of sv.join_warnings || []) warns.push(`The device at ${x.addr} started ${x.count} join requests without finishing them. Compare the codes before you allow anything.`);
   html = warns.map((t) => `<div class="err" style="margin:0 0 10px">${esc(t)}</div>`).join("") + reqHTML + html;
   if (!others && !reqs.length) {
-    html += `<div class="muted small" style="margin-top:10px">To add a computer, open RenderRanch on it and choose <b>Worker</b>: it joins this farm${S.settings.auto_accept ? "" : " once you click <b>Allow</b> here"}.
+    html += `<div class="muted small" style="margin-top:10px">To add a computer, open RenderRanch on it and choose <b>Worker</b>: it asks to join this farm, and you click <b>Allow</b> here. A computer you allow renders this farm's files as this one does, scripts included: allow your own computers.
       On Windows, allow the app when the firewall asks (private networks).${(sv.addresses || []).length ? ` This server's address: <b>${esc(sv.addresses[0])}</b>.` : ""}</div>`;
   }
   const paired = (sv.paired || []).filter((p) => !p.local);
@@ -308,8 +307,13 @@ function renderComputers(sv) {
         <button class="btn small ghost" data-forget="${esc(p.token_sha256)}">Remove</button></div>`).join("") + `</details>`;
   }
   setHTML($("#compList"), html, () => {
+    $("#compList").querySelectorAll("[data-mk]").forEach((i) => {
+      i.onchange = () => {
+        const name = i.closest("[data-name]").dataset.name, k = i.dataset.mk;
+        act(() => api("/api/server/worker-settings", { name, [k]: i.checked }));
+      };
+    });
     $("#tgLocal").onchange = (e) => act(() => api("/api/settings", { server_renders: e.target.checked }));
-    $("#tgAccept").onchange = (e) => act(() => api("/api/settings", { auto_accept: e.target.checked }));
     $("#compList").querySelectorAll("[data-allow],[data-refuse]").forEach((b) => {
       const allow = !!b.dataset.allow;
       b.onclick = () => act(async () => {
@@ -321,6 +325,19 @@ function renderComputers(sv) {
       b.onclick = () => { if (window.confirm("Remove this computer from the farm? It will have to ask to join again.")) act(() => api("/api/server/forget-worker", { token_sha256: b.dataset.forget })); };
     });
   });
+}
+
+// The settings of another computer, changed from here when it lets this
+// farm manage it (its "Let the farm manage this computer" switch).
+function remoteSettings(w) {
+  if (w.local) return "";
+  if (w.manage === "on") {
+    const items = [["enabled", "Renders", w.enabled], ["use_gpu", "Uses its GPU", w.use_gpu], ["low_priority", "Stays usable", w.low_priority]];
+    return `<div class="detail" data-name="${esc(w.name)}" style="display:flex;gap:14px;flex-wrap:wrap;margin-top:4px">` +
+      items.map(([k, label, on]) => `<label class="check small"><input type="checkbox" data-mk="${k}" ${on ? "checked" : ""} ${w.pending ? "disabled" : ""}> ${label}</label>`).join("") +
+      (w.pending ? `<span class="small muted">applying…</span>` : "") + `</div>`;
+  }
+  return `<div class="detail">Its settings can be changed from here once it runs this server's version (it updates itself).</div>`;
 }
 
 function renderFarmInfo(sv) {
@@ -374,7 +391,7 @@ function renderJob(el, j) {
   const started = j.status !== "ready" && j.status !== "preparing";
   const thumb = j.has_thumb ? `style="background-image:url('/api/server/frame?id=${j.id}&t=${j.thumb_stamp}')"` : "";
   let actions = "";
-  if (j.status === "rendering") actions += btn("pause", "⏸ Pause") + btn("cancel", "✕ Cancel", "danger");
+  if (j.status === "rendering") actions += (j.stuck ? btn("unblock", "↻ Try again", "primary") : "") + btn("pause", "⏸ Pause") + btn("cancel", "✕ Cancel", "danger");
   if (j.status === "paused") actions += btn("resume", "▶ Resume") + btn("cancel", "✕ Cancel", "danger");
   if ((j.status === "failed" || j.status === "canceled") && j.frames && j.frames.length) actions += btn("retry", j.done >= j.total ? "↻ Make the video again" : `↻ Render the ${j.total - j.done} missing frames`);
   if (started) actions += btn("open-folder", "📂 Open folder");
@@ -414,35 +431,19 @@ function renderJob(el, j) {
 
   let msgs = "";
   if (j.error && (j.status === "failed")) msgs += `<div class="err">${esc(j.error)}</div>`;
+  if (j.stuck && j.status === "rendering") msgs += `<div class="err">${esc(j.stuck)}</div>`;
   const warns = (info.warnings || []);
-  if (info.needs_trust && ["ready", "rendering", "paused"].includes(j.status)) {
-    const ws = untrustedHelpers();
-    const on = ((S.server && S.server.workers) || []).filter((w) => w.trusted && w.state !== "paused").map((w) => w.local ? "this computer" : w.name);
-    const why = (info.trust_reasons || []).join(" and ");
-    msgs += `<div class="${on.length ? "warn" : "err"}"><b>Only computers that trust this farm's files can render this one</b>, because ${esc(why)}.
-      ${ws.length ? `<br>${esc(ws.join(", "))} ${ws.length > 1 ? "don't" : "doesn't"} trust it yet, so ${ws.length > 1 ? "they" : "it"} won't help.
-        <div style="margin:8px 0 4px"><button class="btn small primary" data-ask-trust="1">Ask ${ws.length > 1 ? "them" : "it"} to trust this farm</button></div>
-        <span class="small">The request shows on ${ws.length > 1 ? "each computer's" : "that computer's"} RenderRanch page, where someone there says yes (on a Linux service: <code>--trust-files</code>).
-        ${j.status === "ready" ? "You can also start now and they join in as soon as they say yes." : "They join in as soon as they say yes."}</span>` : ""}
-      ${on.length ? `<br>Rendering it: ${esc(on.join(", "))}.` : "<br>No such computer is rendering now, so this render waits."}</div>`;
-  }
   if (warns.length && (j.status === "ready" || j.status === "failed")) msgs += `<div class="warn"><b>Good to know</b><ul>${warns.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></div>`;
   setHTML($(".msgs", el), msgs, () => {
-    const b = $("[data-ask-trust]", el);
-    if (b) b.onclick = () => act(async () => { await api("/api/server/ask-trust", { id: j.id }); b.textContent = "Asked ✔"; b.disabled = true; });
   });
 
   const fb = $(".formbox", el);
   if (j.status === "ready") {
     if (!fb.dataset.built) { fb.dataset.built = "1"; buildForm(fb, j); }
+    updDenoise(fb, j);
   } else if (fb.dataset.built) {
     fb.innerHTML = ""; delete fb.dataset.built;
   }
-}
-
-// Computers connected and rendering that don't trust this farm's files.
-function untrustedHelpers() {
-  return ((S.server && S.server.workers) || []).filter((w) => !w.trusted && !w.local && w.state !== "paused").map((w) => w.name);
 }
 
 function btn(a, label, cls = "") { return `<button class="btn small ${cls}" data-act="${a}">${label}</button>`; }
@@ -453,6 +454,62 @@ function engineName(e) {
   if (e.includes("EEVEE")) return "EEVEE";
   if (e.includes("WORKBENCH")) return "Workbench";
   return e;
+}
+
+// How a computer denoises this file, as measured on it (devices.go
+// denoiseClass): computers that denoise on the same device give the same pixels.
+function denoiseClass(dev, d, useGPU, osl) {
+  if (!d || !d.on) return "none";
+  const b = (dev && dev.backends) || [];
+  let r = "CPU";
+  if (useGPU && b.length) r = osl ? (b.includes("OPTIX") ? "OPTIX" : "CPU") : b[0];
+  return ((dev && dev.denoise) || {})[`${r}|${d.denoiser}|${d.gpu ? 1 : 0}`] || "";
+}
+const CPU_DENOISE = "OpenImageDenoise on the CPU";
+
+// The denoising choice, shown only when the computers would denoise
+// differently (updated as computers come and go).
+function updDenoise(fb, j) {
+  const box = $("#fDenoise", fb);
+  const d = j.info.denoise;
+  if (!box || !d || !d.on) { if (box) box.innerHTML = ""; return; }
+  const gpu = $("#fGpu", fb).checked, osl = !!j.info.osl;
+  const refRaw = denoiseClass((S.server || {}).devices, d, gpu && S.settings.use_gpu, osl);
+  const ref = refRaw || "not measured yet";
+  const groups = {};
+  for (const w of ((S.server && S.server.workers) || [])) {
+    if (w.local || w.state === "paused") continue;
+    const c = denoiseClass({ backends: w.backends, denoise: w.denoise }, d, gpu && w.use_gpu, osl) || "not measured yet";
+    (groups[c] = groups[c] || []).push(w.name);
+  }
+  const same = groups[ref] || [];
+  const other = Object.entries(groups).filter(([c]) => c !== ref);
+  const key = ref + "|" + JSON.stringify(groups);
+  if (box.dataset.key === key) return;
+  const was = (box.querySelector("input[name=fDen]:checked") || {}).value;
+  box.dataset.key = key;
+  if (!other.length && refRaw) { box.innerHTML = ""; return; }
+  const def = was || (ref.startsWith(CPU_DENOISE) || !refRaw ? "cpu" : "match");
+  const opt = (v, label) => `<label class="check" style="display:block;margin:4px 0"><input type="radio" name="fDen" value="${v}" ${def === v ? "checked" : ""}> ${label}</label>`;
+  box.innerHTML = `<div class="warn" style="margin:8px 0"><b>Denoising differs between computers.</b> This computer uses ${esc(ref)}; ${other.map(([c, n]) => `${esc(n.join(", "))}: ${esc(c)}`).join("; ")}.
+    Different denoisers give slightly different pixels, which can flicker in an animation.
+    ${refRaw ? "" : "How this computer denoises could not be measured, so it can't be the reference."}
+    ${!refRaw ? "" : opt("match", `Only computers that denoise like this one (exactly as Blender here)${same.length ? ": this computer, " + esc(same.join(", ")) : ": this computer only"}`)}
+    ${opt("cpu", ref.startsWith(CPU_DENOISE) ? "Every computer, with OpenImageDenoise on the CPU (as Blender here)" : "Every computer, with OpenImageDenoise on the CPU: the same denoiser everywhere, a little slower, slightly different from Blender here")}
+    ${opt("any", "Every computer with its own denoiser (fastest)")}</div>`;
+}
+
+// The add-ons on in this computer's Blender: every computer renders with
+// exactly the ticked ones.
+function addonsRow(info, o, row) {
+  const list = (info.addons || []).filter((a) => a !== "cycles");
+  if (!list.length) return "";
+  const on = new Set(o.addons || info.addons);
+  const extra = new Set(info.addons_shipped || []), big = new Set(info.addons_here || info.addons_too_big || []);
+  const label = (a) => a.replace(/^bl_ext\.[^.]+\./, "");
+  return row("Add-ons", `<details class="adv" style="margin:0"><summary>${list.length} on in your Blender, the same on every computer</summary>
+    <div class="small muted" style="margin:4px 0">Every computer renders with exactly these, as Blender here. Add-ons that are not part of Blender are sent to the other computers. Untick those this file does not need.</div>
+    ${list.map((a) => `<label class="check" style="display:block"><input type="checkbox" data-addon="${esc(a)}" ${on.has(a) ? "checked" : ""}> ${esc(label(a))}${big.has(a) ? ' <span class="muted small">(works only on this computer: only this computer renders while it is on)</span>' : extra.has(a) ? ' <span class="muted small">(sent to the other computers)</span>' : ""}</label>`).join("")}</details>`);
 }
 
 function buildForm(fb, j) {
@@ -467,8 +524,10 @@ function buildForm(fb, j) {
       <span class="hint" id="fSize"></span> <button class="btn small ghost" data-pct="50">50 %</button><button class="btn small ghost" data-pct="100">100 %</button>`)}
     ${hasSamples ? row("Quality (samples)", `<input type="number" id="fSamples" value="${o.samples}" min="1">
       <span class="hint">Lower is faster and noisier. The file says ${info.samples}.</span>`) : ""}
-    ${row("Graphics cards", `<label class="check"><input type="checkbox" id="fGpu" ${o.use_gpu ? "checked" : ""}> Use each computer's GPU when it has one</label>`)}
-    ${row("Video", `<label class="check"><input type="checkbox" id="fVideo" ${o.make_video ? "checked" : ""}> Make an MP4 video at the end${info.has_sound ? " (with the scene's sound)" : ""}</label>`)}
+    ${row("Graphics cards", `<label class="check"><input type="checkbox" id="fGpu" ${o.use_gpu ? "checked" : ""}> Use each computer's GPU when it has one</label>${info.engine === "CYCLES" && info.cycles_device === "CPU" ? `<div class="small muted">The file is set to render on the CPU: turn this on for speed (the result can differ very slightly).</div>` : ""}`)}
+    ${row("Video", `<label class="check"><input type="checkbox" id="fVideo" ${o.make_video ? "checked" : ""}> ${info.is_movie ? `Make the video this file is set to (${esc((info.file_ext || "").replace(".", "").toUpperCase() || "video")}, with its own settings)` : `Make an MP4 video at the end${info.has_sound ? " (with the scene's sound)" : ""}`}</label>`)}
+    <div id="fDenoise"></div>
+    ${addonsRow(info, o, row)}
     ${row("Save to", `<input class="out" id="fOut" value="${esc(o.output_dir)}"><button class="btn small" id="fBrowse">Change…</button>`)}
     <details class="adv"><summary>Advanced</summary>
       ${row("Frames per task", `<input type="number" id="fChunk" value="0" min="0" style="width:76px">
@@ -485,6 +544,7 @@ function buildForm(fb, j) {
     $("#fSize", fb).textContent = `→ ${Math.round(info.resolution_x * p / 100)} × ${Math.round(info.resolution_y * p / 100)} pixels`;
   };
   fb.querySelectorAll("input").forEach((i) => i.addEventListener("input", upd));
+  $("#fGpu", fb).addEventListener("change", () => updDenoise(fb, j));
   fb.querySelectorAll("[data-pct]").forEach((b) => { b.onclick = () => { $("#fPct", fb).value = b.dataset.pct; upd(); }; });
   upd();
   $("#fBrowse", fb).onclick = () => act(async () => {
@@ -492,16 +552,14 @@ function buildForm(fb, j) {
     if (r.path) $("#fOut", fb).value = r.path;
   });
   $("#fGo", fb).onclick = () => act(async () => {
-    const ws = info.needs_trust ? untrustedHelpers() : [];
-    if (ws.length && !window.confirm(`${ws.join(", ")} ${ws.length > 1 ? "don't" : "doesn't"} trust this farm's files, so ${ws.length > 1 ? "they" : "it"} won't help with this render until someone there says yes.
-
-Start anyway?`)) return;
     const opts = {
       frame_start: +$("#fStart", fb).value, frame_end: +$("#fEnd", fb).value, frame_step: Math.max(1, +$("#fStep", fb).value || 1),
       resolution_percentage: +$("#fPct", fb).value || 100,
       samples: hasSamples ? (+$("#fSamples", fb).value || 0) : 0,
       use_gpu: $("#fGpu", fb).checked, make_video: $("#fVideo", fb).checked,
       output_dir: $("#fOut", fb).value.trim(), chunk_size: Math.max(0, +$("#fChunk", fb).value || 0),
+      addons: [...fb.querySelectorAll("[data-addon]")].filter((c) => c.checked).map((c) => c.dataset.addon).concat((info.addons || []).filter((a) => a === "cycles")),
+      denoise_mode: (fb.querySelector("input[name=fDen]:checked") || {}).value || "match",
     };
     $("#fGo", fb).disabled = true;
     try { await api("/api/server/start", { id: j.id, options: opts }); }
@@ -533,9 +591,7 @@ function renderWorker() {
   setHTML($("#wSwitches"), `
     ${sw("worker_enabled", "Take part in renders", "Turn off to keep this computer for yourself. Frames it was rendering go to the others.", st.worker_enabled)}
     ${sw("low_priority", "Keep this computer usable", "Blender runs at low priority: your programs stay smooth, renders slow down a little while you work.", st.low_priority)}
-    ${sw("use_gpu", "Use the graphics card", "Much faster with Cycles on NVIDIA, AMD and Intel Arc graphics. Turn off if the GPU runs out of memory.", st.use_gpu)}
-    ${sw("auto_join", "Join the server automatically", "When this computer is in no farm yet, it joins the only server it finds. Turn off to choose the server yourself.", st.auto_join)}
-    ${sw("trust_files", "Trust this farm's files", "For the farm this computer works for: also renders its files that run Python (scripted drivers, add-on scripts) or read files outside the .blend, such as a network share, as when you open them yourself. Python in a .blend can run any program, so turn this on only for your own server. Forgetting the farm turns it off.", w.trusted)}`, () => {
+    ${sw("use_gpu", "Use the graphics card", "Much faster with Cycles on NVIDIA, AMD and Intel Arc graphics. Turn off if the GPU runs out of memory.", st.use_gpu)}`, () => {
     $("#wSwitches").querySelectorAll("input[data-k]").forEach((i) => {
       i.onchange = () => act(() => api("/api/settings", { [i.dataset.k]: i.checked }));
     });
@@ -555,20 +611,21 @@ function renderWorker() {
     if (j && j.status === "failed") joinHTML = `<div class="err" style="margin:0 0 10px">Could not join ${esc(j.server)}: ${esc(j.error)}</div>`;
     const needJoin = w.level === "join" || !(w.farms || []).length;
     if (needJoin) {
-      joinHTML += `<div class="banner info" style="margin:0 0 12px"><b>Join a farm</b><br>${serverRows ||
+      joinHTML += `<div class="banner info" style="margin:0 0 12px"><b>Choose your server</b><br>
+        <span class="small">This computer renders that server's files as the server itself does, scripts included, and the server manages its settings: choose your own server. Its page then shows this computer: click <b>Allow</b> there.</span><br>${serverRows ||
         `<span class="muted">No server found yet. Open RenderRanch on the computer that sends the renders and choose <b>Server</b> (same network), or type its address below.</span>`}</div>`;
     } else if (serverRows) {
-      joinHTML += `<details class="adv" style="margin:0 0 10px" ${w.level === "searching" ? "open" : ""}><summary>Other servers on the network</summary>${serverRows}</details>`;
+      joinHTML += `<details class="adv" style="margin:0 0 10px" ${w.level === "searching" ? "open" : ""}><summary>Other servers on the network (${servers.length})</summary>
+        <div class="small muted">Join another one to work for it too: this computer renders for whichever of its servers has a render going.</div>${serverRows}</details>`;
     }
   }
-  if (w.trust_ask) {
-    joinHTML = `<div class="banner info" style="margin:0 0 12px"><b>${esc(w.server || "The server")} (${esc(w.address)}) asks this computer to trust its files</b><br>
-      For the render ${esc(w.trust_ask)}. Without it, this computer doesn't help with that render (the others still do).
-      Trusting lets that server's .blend files run programs on this computer, like a file you open yourself: say yes only if it is your own server.
-      <div style="margin-top:8px"><button class="btn small primary" id="wTrustYes">Trust this farm's files</button>
-      <button class="btn small ghost" id="wTrustNo">Not now</button></div></div>` + joinHTML;
+  for (const f of (w.farms || []).filter((x) => !x.confirmed)) {
+    joinHTML = `<div class="banner info" style="margin:0 0 12px"><b>Keep working for ${esc(f.name)}?</b><br>
+      This computer joined it automatically with an older version. A server this computer works for now renders its files here as on its own computer, scripts included, and manages this computer's settings.
+      <div style="margin-top:8px"><button class="btn small primary" data-confirm-farm="${esc(f.server_id)}">Keep working for it</button>
+      <button class="btn small ghost" data-forget-farm="${esc(f.server_id)}">Forget it</button></div></div>` + joinHTML;
   }
-  const farms = (w.farms || []).map((f) => `<div class="comp small"><div class="info">${esc(f.name)} <span class="muted">joined ${esc(new Date(f.since).toLocaleDateString())}</span></div>
+  const farms = (w.farms || []).filter((f) => f.confirmed).map((f) => `<div class="comp small"><div class="info">${esc(f.name)}${f.current ? ' <span class="tag">working for it now</span>' : ""} <span class="muted">joined ${esc(new Date(f.since).toLocaleDateString())}</span></div>
     <button class="btn small ghost" data-forget-farm="${esc(f.server_id)}">Forget</button></div>`).join("");
   setHTML($("#wConn"), joinHTML + `<h2>🔗 Server</h2>
     <div>${w.server ? `<b>${esc(w.server)}</b> <span class="muted">${esc(w.address)}</span>` : `<span class="muted">Not found yet</span>`}</div>
@@ -579,14 +636,14 @@ function renderWorker() {
         <button class="btn small" id="wAddrSave">Save</button></div>
       <div class="small muted" style="margin-top:6px">Only needed when automatic discovery is blocked (some routers, VPNs or virtual machines).</div>
     </details>
-    ${farms ? `<details class="adv"><summary>Farms this computer joined</summary>${farms}</details>` : ""}`, () => {
+    ${farms ? `<details class="adv" open><summary>Servers this computer works for</summary>${farms}</details>` : ""}`, () => {
     $("#wAddrSave").onclick = () => act(() => api("/api/settings", { server_address: $("#wAddr").value.trim() }));
     $("#wConn").querySelectorAll("[data-join]").forEach((b) => {
       b.onclick = () => act(() => api("/api/worker/join", { fingerprint: b.dataset.join }));
     });
-    const ty = $("#wTrustYes"), tn = $("#wTrustNo");
-    if (ty) ty.onclick = () => act(() => api("/api/settings", { trust_files: true }));
-    if (tn) tn.onclick = () => act(() => api("/api/worker/trust-ask-dismiss", {}));
+    $("#wConn").querySelectorAll("[data-confirm-farm]").forEach((b) => {
+      b.onclick = () => act(() => api("/api/worker/confirm", { server_id: b.dataset.confirmFarm }));
+    });
     const jc = $("#wJoinCancel");
     if (jc) jc.onclick = () => act(() => api("/api/worker/join", { cancel: true }));
     $("#wConn").querySelectorAll("[data-forget-farm]").forEach((b) => {

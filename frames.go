@@ -51,6 +51,10 @@ func checkFrame(path, ext string) error {
 		ok = has("\x01\xda")
 	case "avif":
 		ok = len(head) >= 12 && (string(head[4:12]) == "ftypavif" || string(head[4:12]) == "ftypavis")
+	default:
+		// A format this app has no check for (a newer Blender's): kept as
+		// rendered, never opened by the server.
+		ok = n > 0
 	case "tga":
 		// TGA has no signature: image type 1-3 or 9-11, colour map 0 or 1.
 		ok = len(head) >= 3 && head[1] <= 1 && (head[2] >= 1 && head[2] <= 3 || head[2] >= 9 && head[2] <= 11)
@@ -101,7 +105,7 @@ func sanitizeFrame(path string) error {
 
 func safeChunks(b []byte) []byte {
 	var out []byte
-	sizes := map[string][2]int{"sRGB": {1, 1}, "gAMA": {4, 4}, "cHRM": {32, 32}, "cICP": {4, 4}, "pHYs": {9, 9}, "tEXt": {2, 4096}}
+	sizes := map[string][2]int{"sRGB": {1, 1}, "gAMA": {4, 4}, "cHRM": {32, 32}, "cICP": {4, 4}, "pHYs": {9, 9}, "tEXt": {2, 65536}}
 	texts := 0
 	for i := 8; i+12 <= len(b); {
 		n := int(binary.BigEndian.Uint32(b[i:]))
@@ -122,7 +126,7 @@ func safeChunks(b []byte) []byte {
 			continue
 		}
 		if typ == "tEXt" {
-			if texts++; texts > 16 || !validText(data) {
+			if texts++; texts > 256 || !validText(data) {
 				continue
 			}
 		}

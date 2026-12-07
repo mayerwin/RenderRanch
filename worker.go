@@ -50,11 +50,12 @@ type Worker struct {
 	others    []Found    // servers on the network this computer has not joined
 	joining   *JoinState // asking a server to accept this computer
 	joinStop  chan struct{}
-	autoAt    time.Time // last automatic join attempt
-	trustAsk  string    // the server asks this computer to trust its files (why)
-	trustNoID string    // server whose requests the user answered "Not now"...
-	trustNoTo time.Time // ...until then
-	cmdTrust  bool      // the running Flamenco Worker renders files that need trust
+	autoAt    time.Time   // last automatic join attempt
+	cmdTrust  bool        // the running Flamenco Worker renders files that need trust
+	reaskAt   time.Time   // last automatic request to a server that removed this computer
+	multiAt   time.Time   // last look at this computer's other farms (one with a render wins)
+	othersAt  time.Time   // last look for other servers on the network (offered on the page)
+	devices   DeviceProbe // what this computer renders and denoises on (devices.py)
 }
 
 // JoinState is shown on the worker page while it asks a server to join.
@@ -93,11 +94,19 @@ func (w *Worker) set(level, state string) {
 }
 
 func (w *Worker) enabled() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.enabledLocked()
+}
+
+// enabledLocked (w.mu held): this computer renders for the farm it works
+// for now (its own switch, and that farm's server did not turn it off).
+func (w *Worker) enabledLocked() bool {
 	s := w.app.Settings()
 	if w.local {
 		return s.ServerRenders
 	}
-	return s.WorkerEnabled
+	return s.WorkerEnabled && !contains(s.FarmOff, w.hello.ServerID)
 }
 
 func (w *Worker) Start() { go w.loop() }
@@ -133,28 +142,20 @@ func (w *Worker) loop() {
 	if _, err := writeScripts(w.p); err != nil {
 		w.set("error", "Cannot write the Blender scripts: "+err.Error())
 	}
+	// Reports go on while step() downloads or waits: the server's page
+	// always shows this computer and what it is doing.
+	go func() {
+		for w.sleep(time.Second) {
+			w.report()
+		}
+	}()
 	for {
 		select {
 		case <-w.stopCh:
 			return
 		default:
 		}
-		if !w.enabled() {
-			w.stopFlamenco()
-			w.set("paused", "Rendering is turned off on this computer.")
-			w.report()
-			if !w.sleep(2 * time.Second) {
-				return
-			}
-			continue
-		}
-		if !w.step() {
-			if !w.sleep(2 * time.Second) {
-				return
-			}
-			continue
-		}
-		w.report()
+		w.step()
 		if !w.sleep(2 * time.Second) {
 			return
 		}
@@ -196,7 +197,11 @@ func (w *Worker) findServer() (Found, bool) {
 		h, err := fetchHello(w.fixedServer, w.localPair.Fingerprint)
 		return Found{Addr: w.fixedServer, Hello: h}, err == nil
 	}
-	pairs := loadPairings(w.p)
+	return w.findServerIn(confirmedPairings(w.p))
+}
+
+// findServerIn looks for one of these farms' servers.
+func (w *Worker) findServerIn(pairs []Pairing) (Found, bool) {
 	if len(pairs) == 0 {
 		return Found{}, false
 	}
@@ -207,6 +212,20 @@ func (w *Worker) findServer() (Found, bool) {
 			}
 		}
 		return Found{}, false
+	}
+	// The farm it works for now first, while it answers (busiestFarm alone
+	// decides when to move to another farm).
+	w.mu.Lock()
+	curAddr, curID := w.addr, w.hello.ServerID
+	w.mu.Unlock()
+	if curAddr != "" {
+		for _, p := range pairs {
+			if p.ServerID == curID {
+				if h, err := fetchHello(curAddr, p.Fingerprint); err == nil && h.ServerID == p.ServerID {
+					return Found{Addr: curAddr, Hello: h}, true
+				}
+			}
+		}
 	}
 	if a := w.serverAddress(); a != "" {
 		if f, ok := try(a); ok {
@@ -240,6 +259,74 @@ func (w *Worker) findServer() (Found, bool) {
 	}
 	w.refreshOthers(found)
 	return Found{}, false
+}
+
+// busiestFarm: a computer in several farms works for the one with a render
+// going (the one it works for now first), when it is not rendering.
+func (w *Worker) busiestFarm(f Found) Found {
+	w.mu.Lock()
+	cur := w.hello.ServerID
+	due := time.Since(w.multiAt) > 15*time.Second
+	w.mu.Unlock()
+	pairs := confirmedPairings(w.p)
+	off := w.app.Settings().FarmOff
+	if len(pairs) < 2 || f.Hello.Busy && f.Hello.ServerID == cur && !contains(off, cur) || w.currentTask() != "" || w.local || !due {
+		return f
+	}
+	w.mu.Lock()
+	w.multiAt = time.Now()
+	w.mu.Unlock()
+	var busy []Found
+	for _, p := range pairs {
+		if contains(off, p.ServerID) {
+			continue // that farm's server turned this computer off
+		}
+		if p.ServerID == f.Hello.ServerID {
+			if f.Hello.Busy {
+				busy = append(busy, f)
+			}
+			continue
+		}
+		if p.LastAddr == "" {
+			continue
+		}
+		// Another farm on another version would make this computer install
+		// that version: it stays with the farm it works for.
+		if h, err := fetchHello(p.LastAddr, p.Fingerprint); err == nil && h.ServerID == p.ServerID && h.Busy &&
+			strings.TrimPrefix(h.Version, "v") == strings.TrimPrefix(Version, "v") && h.Proto == protoVersion {
+			busy = append(busy, Found{Addr: p.LastAddr, Hello: h})
+		}
+	}
+	for _, b := range busy {
+		if b.Hello.ServerID == cur {
+			return b
+		}
+	}
+	if len(busy) > 0 {
+		return busy[0]
+	}
+	return f
+}
+
+// confirmOld: farms joined by 1.3.2 or older were joined automatically,
+// when a farm could not run scripts here. They are confirmed by themselves
+// only where this computer already trusted them (or was installed for
+// them); the others wait for a click on this page.
+func (w *Worker) confirmOld() {
+	if w.local {
+		return
+	}
+	st := w.app.Settings()
+	for _, p := range loadPairings(w.p) {
+		if p.Confirmed || p.New {
+			continue // only farms joined by 1.3.2 or older
+		}
+		pinned := w.serverAddress() != "" && p.LastAddr != "" && sameHost(p.LastAddr, w.serverAddress())
+		if st.trusts(p.ServerID) || st.TrustNext || st.TrustFiles || pinned {
+			confirmPairing(w.p, p.ServerID)
+			log.Printf("the farm of %s is confirmed (chosen for this computer before)", p.Name)
+		}
+	}
 }
 
 // refreshOthers keeps the list of servers the page offers to join (found =
@@ -285,31 +372,70 @@ func (w *Worker) joinMessage(prefix string) string {
 
 // autoJoin: a computer in no farm yet asks the only server it finds (or the
 // one at the address it was given), when "Join automatically" is on.
-func (w *Worker) autoJoin() {
-	if w.local || !w.app.Settings().AutoJoin {
+//
+// afterLoss: the farm it worked for has not answered for a while (a server
+// reinstalled gets a new identity): it asks the only server found, and keeps
+// trusting the new farm's files if it trusted the old one's.
+func (w *Worker) autoJoin(afterLoss bool) {
+	st := w.app.Settings()
+	if w.local || !st.WorkerEnabled {
+		return
+	}
+	// A computer chooses its farm itself (a click on its page). The only
+	// automatic joins: the server at the address it was given (--server,
+	// or typed on its page), and its own server again after a reinstall.
+	if !afterLoss && w.serverAddress() == "" {
 		return
 	}
 	w.mu.Lock()
 	busy := w.joining != nil && w.joining.Status == "asking"
 	recent := time.Since(w.autoAt) < time.Minute
-	var only string
-	if len(w.others) == 1 {
-		only = w.others[0].Hello.Fingerprint
+	var cand *Found
+	if len(w.others) == 1 && !contains(st.Refused, w.others[0].Hello.Fingerprint) {
+		c := w.others[0]
+		cand = &c
 	}
 	w.mu.Unlock()
-	if busy || recent || only == "" {
+	if busy || recent || cand == nil {
 		return
+	}
+	var replaces *Pairing
+	if afterLoss {
+		// Only the same server reinstalled (new identity): same name, and
+		// at the address this computer was given or used for its farm.
+		// Any other server needs a click on this computer.
+		for _, p := range loadPairings(w.p) {
+			sameAddr := sameHost(cand.Addr, p.LastAddr) || (w.serverAddress() != "" && sameHost(cand.Addr, w.serverAddress()))
+			if strings.EqualFold(cleanName(cand.Hello.Name), p.Name) && sameAddr {
+				pp := p
+				pp.pinned = w.serverAddress() != "" && sameHost(cand.Addr, w.serverAddress())
+				replaces = &pp
+				break
+			}
+		}
+		if replaces == nil {
+			return
+		}
+		log.Printf("the farm's server has not answered for a while and answers again with a new identity (reinstalled?): joining it again")
+	} else {
+		log.Printf("joining the only server found, automatically")
 	}
 	w.mu.Lock()
 	w.autoAt = time.Now()
 	w.mu.Unlock()
-	log.Printf("joining the only server found, automatically")
-	w.Join(only)
+	w.join(cand.Hello.Fingerprint, replaces)
 }
 
 // Join asks the server with this fingerprint (from the page's list) to
 // accept this computer. It runs in the background; the page shows the code.
 func (w *Worker) Join(fingerprint string) error {
+	w.app.updateSettings(func(st *Settings) { st.Refused = without(st.Refused, fingerprint) }) // asked by hand: decided again
+	return w.join(fingerprint, nil)
+}
+
+// join asks. replaces: the farm this one replaces (its server reinstalled):
+// on success that pairing goes, and its trust carries over.
+func (w *Worker) join(fingerprint string, replaces *Pairing) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	var target *Found
@@ -329,7 +455,10 @@ func (w *Worker) Join(fingerprint string) error {
 	w.joinStop, w.joining = stop, js
 	f := *target
 	go func() {
-		name, err := askToJoin(w.p, f, func(code string) {
+		// A rejoin is confirmed only when this computer was installed for
+		// that address; a click on its page is a choice.
+		confirmed := replaces == nil || replaces.pinned
+		name, err := askToJoin(w.p, f, confirmed, func(code string) {
 			w.mu.Lock()
 			js.Code = code
 			w.mu.Unlock()
@@ -342,7 +471,21 @@ func (w *Worker) Join(fingerprint string) error {
 		w.joinStop = nil
 		if err != nil {
 			js.Status, js.Error = "failed", err.Error()
+			if strings.Contains(err.Error(), "refused this computer") {
+				go w.app.updateSettings(func(st *Settings) {
+					if !contains(st.Refused, fingerprint) {
+						st.Refused = append(st.Refused, fingerprint)
+					}
+				})
+			}
 			return
+		}
+		if replaces != nil && replaces.ServerID != f.Hello.ServerID {
+			old := replaces.ServerID
+			// The new identity replaces the old one (saved confirmed only
+			// when this computer was installed for that address: anyone
+			// could take a server's name and address while it is off).
+			go forgetPairing(w.p, old)
 		}
 		js.Status = "joined"
 		js.Server = name
@@ -371,22 +514,52 @@ func (w *Worker) CancelJoin() {
 // step does one round of: find server, join it if needed, get tools, keep
 // Flamenco Worker running behind the relay.
 func (w *Worker) step() bool {
-	if w.localPair == nil && len(loadPairings(w.p)) == 0 {
+	w.confirmOld()
+	if w.localPair == nil && len(confirmedPairings(w.p)) == 0 {
 		w.stopFlamenco()
 		if m := versionMismatch(); m != "" {
 			w.set("error", m)
 			return false
 		}
 		w.refreshOthers(nil)
-		w.autoJoin()
+		w.autoJoin(false)
+		if pending := loadPairings(w.p); len(pending) > 0 {
+			// Joined with an older version: say so on that server's page
+			// too (reports only: nothing is rendered or changed for it).
+			if f, ok := w.findServerIn(pending); ok {
+				if pp := w.pairingFor(f.Hello.ServerID); pp != nil {
+					if pp.LastAddr != f.Addr {
+						pp.LastAddr = f.Addr
+						savePairing(w.p, *pp)
+					}
+					w.mu.Lock()
+					w.addr, w.hello, w.helloAt, w.pair = f.Addr, f.Hello, time.Now(), pp
+					w.mu.Unlock()
+				}
+			}
+			w.set("join", "Confirm below that this computer keeps working for its server (or run \"renderranch confirm\").")
+			return false
+		}
 		w.set("join", w.joinMessage("Not part of a farm yet."))
 		return false
 	}
 	f, ok := w.findServer()
+	if ok {
+		f = w.busiestFarm(f)
+	}
 	if !ok {
 		if m := versionMismatch(); m != "" {
 			w.set("error", m)
 			return false
+		}
+		w.mu.Lock()
+		if w.lostSince.IsZero() {
+			w.lostSince = time.Now()
+		}
+		lost := time.Since(w.lostSince)
+		w.mu.Unlock()
+		if lost > 15*time.Minute && w.localPair == nil {
+			w.autoJoin(true)
 		}
 		w.set("searching", "Looking for the server of your farm on the local network… Open the app on that computer. If it was reinstalled, ask it again below.")
 		return false
@@ -404,9 +577,22 @@ func (w *Worker) step() bool {
 	rej := w.rejected == hello.ServerID
 	w.mu.Unlock()
 	if rej {
+		w.stopFlamenco()
+		refused := contains(w.app.Settings().Refused, f.Hello.Fingerprint)
 		w.mu.Lock()
 		w.others = []Found{f}
+		due := time.Since(w.reaskAt) > time.Hour && !refused && (w.joining == nil || w.joining.Status != "asking")
+		if due {
+			w.reaskAt = time.Now()
+		}
 		w.mu.Unlock()
+		if st := w.app.Settings(); due && st.WorkerEnabled {
+			// Ask again, at most once an hour: a computer removed on purpose
+			// shows on the server page for a click (Allow or Refuse), one
+			// dropped by accident (the server's list was lost) comes back.
+			log.Printf("asking the server to accept this computer again")
+			w.join(f.Hello.Fingerprint, nil)
+		}
 		w.set("join", w.joinMessage("The server \""+hello.Name+"\" no longer accepts this computer (it was removed from its list)."))
 		return false
 	}
@@ -415,10 +601,29 @@ func (w *Worker) step() bool {
 	w.addr = f.Addr
 	w.hello = hello
 	w.helloAt = time.Now()
+	w.pair = pair // reports go out from now on
 	w.mu.Unlock()
 
+	// The farm runs one version: this computer installs the server's.
 	if hello.Proto != protoVersion || (hello.Flamenco != "" && hello.Flamenco != flamencoVersion) {
-		w.set("error", fmt.Sprintf("The server runs app version %s, this computer %s. Use the same version everywhere.", hello.Version, Version))
+		w.stopFlamenco() // never render for a server it does not understand
+		if w.app.followServer(hello.Version, true) {
+			w.set("preparing", fmt.Sprintf("Installing version %s, the server's (this computer has %s)…", cleanName(hello.Version), Version))
+		} else {
+			msg := fmt.Sprintf("The server runs app version %s, this computer %s. Use the same version everywhere.", cleanName(hello.Version), Version)
+			if e := currentUpdate().Error; e != "" {
+				msg += " Installing it failed: " + e + " (tried again in 30 minutes)."
+			}
+			w.set("error", msg)
+		}
+		return false
+	}
+	if !w.local {
+		w.app.followServer(hello.Version, false)
+	}
+	if !w.enabled() {
+		w.stopFlamenco()
+		w.set("paused", "Rendering is turned off on this computer.")
 		return false
 	}
 	if !hello.Ready || hello.BlenderVersion == "" {
@@ -439,6 +644,7 @@ func (w *Worker) step() bool {
 	}
 
 	if w.blenderV != hello.BlenderVersion {
+		w.stopFlamenco() // no frame rendered with another Blender meanwhile
 		w.set("preparing", "Getting Blender "+hello.BlenderVersion+" (the server's version)…")
 		path, err := ensureBlenderVersion(w.p, hello.BlenderVersion, &w.prog)
 		w.prog.Finish(err)
@@ -449,6 +655,18 @@ func (w *Worker) step() bool {
 		}
 		w.mu.Lock()
 		w.blender, w.blenderV = path, hello.BlenderVersion
+		w.mu.Unlock()
+	}
+
+	w.mu.Lock()
+	probe := w.devices.Blender != blenderStamp(w.blender) || w.devices.Denoise == nil
+	bl := w.blender
+	w.mu.Unlock()
+	if probe {
+		w.set("preparing", "Checking how this computer renders and denoises (once per Blender)…")
+		d := probeDevices(bl, filepath.Join(w.p.Root, "scripts"), filepath.Join(w.p.Worker, "devices.json"))
+		w.mu.Lock()
+		w.devices = d
 		w.mu.Unlock()
 	}
 
@@ -482,6 +700,17 @@ func (w *Worker) step() bool {
 	if err := w.ensureFlamenco(rl.URL(), hello); err != nil {
 		w.set("error", "Could not start Flamenco Worker: "+err.Error())
 		return false
+	}
+	if !w.local {
+		w.mu.Lock()
+		due := time.Since(w.othersAt) > 30*time.Second
+		if due {
+			w.othersAt = time.Now()
+		}
+		w.mu.Unlock()
+		if due {
+			go w.refreshOthers(nil) // other servers this computer could also work for
+		}
 	}
 	if cur := w.currentTask(); cur != "" {
 		w.set("rendering", "Rendering "+cur)
@@ -532,17 +761,10 @@ func (w *Worker) ServerID() string {
 }
 
 func (w *Worker) ensureFlamenco(relayURL string, hello Hello) error {
-	if s := w.app.Settings(); !w.local && (s.TrustNext || s.TrustFiles) && isHex(hello.ServerID) {
-		// --trust-files (or the 1.3.1 switch): trust the farm it works for.
-		w.app.updateSettings(func(st *Settings) {
-			st.setTrust(hello.ServerID, true)
-			st.TrustNext, st.TrustFiles, st.TrustFlagUsed = false, false, true
-		})
-	}
 	s := w.app.Settings()
-	// The server's own worker renders the user's own files; another computer
-	// runs scripts only for a farm it chose to trust.
-	scripts := w.local || s.trusts(hello.ServerID)
+	// A farm this computer chose is trusted: its files render as on the
+	// server's own computer, scripts included.
+	scripts := true
 	key := fmt.Sprintf("%s|%s|%s|%v|%v|%v", relayURL, hello.ServerID, w.blender, s.LowPriority, s.UseGPU, scripts)
 	w.mu.Lock()
 	running := w.cmd != nil && !closed(w.cmdDone)
@@ -588,10 +810,12 @@ func (w *Worker) ensureFlamenco(relayURL string, hello Hello) error {
 		"RR_SERVER="+relayURL,
 		"RR_DATA="+w.p.Root,
 		"RR_BLENDER="+w.blender,
+		"RR_BLENDER_VERSION="+w.blenderV,
 		"RR_LOWPRIO="+b2s(s.LowPriority),
 		"RR_GPU="+b2s(s.UseGPU),
 		"RR_TRUST_BLEND="+b2s(scripts),
 		"RR_WORKER="+w.workerName(),
+		"RR_LOCAL="+b2s(w.local),
 	)
 	cmd.Env = env
 	cmd.Stdout, cmd.Stderr = logf, logf
@@ -711,8 +935,15 @@ func (w *Worker) report() {
 	}
 	w.lastRep = time.Now()
 	prog := w.prog.Snapshot()
+	st := w.app.Settings()
+	sid, farm := w.hello.ServerID, w.hello.Name
+	confirmed := w.pair != nil && w.pair.Confirmed
 	rep := WorkerReport{Name: w.workerName(), OS: osLabel(), AppVersion: Version, BlenderVersion: w.blenderV,
-		Device: w.device(), Enabled: w.enabled(), State: w.state, Local: w.local, Trusted: w.cmdTrust && w.cmd != nil && !closed(w.cmdDone)}
+		Device: w.device(), Enabled: w.enabledLocked(), State: w.state, Level: w.level, Local: w.local, Trusted: w.cmdTrust && w.cmd != nil && !closed(w.cmdDone),
+		LowPriority: st.LowPriority, UseGPU: st.UseGPU, TrustOn: true, Manage: "on", Backends: w.devices.Backends, Denoise: w.devices.Denoise}
+	if w.local {
+		rep.Manage = "off"
+	}
 	if prog.Active {
 		rep.Progress = &prog
 	}
@@ -726,15 +957,36 @@ func (w *Worker) report() {
 		return
 	}
 	var reply struct {
-		TrustAsk string `json:"trust_ask"`
+		Manage *RemoteSettings `json:"manage"`
 	}
 	if resp.StatusCode == 200 {
 		json.NewDecoder(io.LimitReader(resp.Body, 1<<16)).Decode(&reply)
 	}
 	resp.Body.Close()
 	w.mu.Lock()
-	w.trustAsk = cleanText(reply.TrustAsk, 300)
 	w.mu.Unlock()
+	if m := reply.Manage; resp.StatusCode == 200 && m != nil && !w.local && isHex(sid) && confirmed {
+		// Changed on the server's page (this computer lets its farm manage it).
+		w.app.updateSettings(func(st *Settings) {
+			if m.Enabled != nil {
+				// Per farm: one server turning this computer off does not
+				// stop it for its other farms.
+				st.FarmOff = without(st.FarmOff, sid)
+				if *m.Enabled {
+					st.WorkerEnabled = true
+				} else {
+					st.FarmOff = append(st.FarmOff, sid)
+				}
+			}
+			if m.LowPriority != nil {
+				st.LowPriority = *m.LowPriority
+			}
+			if m.UseGPU != nil {
+				st.UseGPU = *m.UseGPU
+			}
+		})
+		log.Printf("settings changed from the page of %s", cleanName(farm))
+	}
 	if resp.StatusCode == http.StatusUnauthorized && w.localPair == nil {
 		// The server no longer knows this computer (removed from its list).
 		// Keep the pairing (the user decides), stop working for it, and say so.
@@ -759,17 +1011,7 @@ type WorkerViewLocal struct {
 	Farms    []FarmView   `json:"farms"`
 	Servers  []ServerSeen `json:"servers"` // on the network, not joined
 	Joining  *JoinState   `json:"joining,omitempty"`
-	// TrustAsk: the server's user asks this computer to trust the farm's
-	// files, for this render (shown until answered or dismissed).
-	TrustAsk string `json:"trust_ask,omitempty"`
-	Trusted  bool   `json:"trusted"` // this computer trusts the files of the farm it works for
-}
-
-// DismissTrustAsk hides that server's requests for 6 hours ("Not now").
-func (w *Worker) DismissTrustAsk() {
-	w.mu.Lock()
-	w.trustNoID, w.trustNoTo = w.hello.ServerID, time.Now().Add(6*time.Hour)
-	w.mu.Unlock()
+	Trusted  bool         `json:"trusted"` // this computer trusts the files of the farm it works for
 }
 
 // cleanText keeps printable characters only, at most n bytes.
@@ -791,7 +1033,7 @@ func (w *Worker) View() WorkerViewLocal {
 		addr = w.fixedServer
 	}
 	v := WorkerViewLocal{Level: w.level, State: w.state, Server: w.hello.Name, Address: addr,
-		Blender: w.blenderV, Device: w.device(), Progress: w.prog.Snapshot(), Enabled: w.enabled()}
+		Blender: w.blenderV, Device: w.device(), Progress: w.prog.Snapshot(), Enabled: w.enabledLocked()}
 	for _, f := range w.others {
 		v.Servers = append(v.Servers, ServerSeen{Name: cleanName(f.Hello.Name), Address: f.Addr, Fingerprint: f.Hello.Fingerprint, Version: cleanName(f.Hello.Version)})
 	}
@@ -799,14 +1041,10 @@ func (w *Worker) View() WorkerViewLocal {
 		j := *w.joining
 		v.Joining = &j
 	}
-	st := w.app.Settings()
-	v.Trusted = w.local || st.trusts(w.hello.ServerID) || st.TrustNext
-	dismissed := w.trustNoID == w.hello.ServerID && time.Now().Before(w.trustNoTo)
-	if w.trustAsk != "" && !dismissed && !v.Trusted {
-		_, v.TrustAsk, _ = strings.Cut(w.trustAsk, "|")
-	}
+	v.Trusted = true
 	for _, p := range loadPairings(w.p) {
-		v.Farms = append(v.Farms, FarmView{ServerID: p.ServerID, Name: p.Name, Since: p.Since}) // no token on the page
+		cur := (w.pair != nil || w.localPair != nil) && p.ServerID == w.hello.ServerID
+		v.Farms = append(v.Farms, FarmView{ServerID: p.ServerID, Name: p.Name, Since: p.Since, Confirmed: p.Confirmed, Current: cur}) // no token on the page
 	}
 	return v
 }

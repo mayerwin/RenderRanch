@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -59,12 +60,21 @@ func (p *Progress) Snapshot() ProgressInfo {
 	return p.in
 }
 
-var httpClient = &http.Client{Timeout: 0}
+// No overall timeout (downloads take long), but a server that stops
+// answering is noticed: 60 s for the headers, 2 minutes without a byte
+// during a download (downloadOnce).
+var httpClient = &http.Client{Timeout: 0, Transport: &http.Transport{
+	Proxy: http.ProxyFromEnvironment, ResponseHeaderTimeout: 60 * time.Second,
+	TLSHandshakeTimeout: 20 * time.Second, IdleConnTimeout: 90 * time.Second}}
 
 const userAgent = "RenderRanch (+https://github.com/mayerwin/RenderRanch)"
 
 func httpGet(url string) (*http.Response, error) {
-	req, err := http.NewRequest("GET", url, nil)
+	return httpGetCtx(context.Background(), url)
+}
+
+func httpGetCtx(ctx context.Context, url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +115,12 @@ func downloadFile(url, dest, wantSHA string, prog *Progress, label string) error
 }
 
 func downloadOnce(url, dest, wantSHA string, prog *Progress, label string) error {
-	resp, err := httpGet(url)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const idle = 2 * time.Minute
+	stall := time.AfterFunc(idle, cancel) // no byte for that long: give up (then retry)
+	defer stall.Stop()
+	resp, err := httpGetCtx(ctx, url)
 	if err != nil {
 		return err
 	}
@@ -123,6 +138,7 @@ func downloadOnce(url, dest, wantSHA string, prog *Progress, label string) error
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
+			stall.Reset(idle)
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				f.Close()
 				os.Remove(tmp)

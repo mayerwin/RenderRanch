@@ -124,14 +124,17 @@ type Settings struct {
 	ServerAddress string `json:"server_address"`  // worker: fixed server instead of discovery
 	BlenderPath   string `json:"blender_path"`    // server: Blender chosen by the user
 	LastOutputDir string `json:"last_output_dir"` // server: remembered output parent
-	AutoJoin      bool   `json:"auto_join"`       // worker: join the only server found, without a click
-	AutoAccept    bool   `json:"auto_accept"`     // server: accept computers that ask, without a click
-	TrustFiles    bool   `json:"trust_files"`     // 1.3.1 only: trust any server (now: TrustNext, then TrustedServers)
-	// worker: servers (IDs) whose files this computer trusts: it renders
-	// their files that run Python or read network shares.
+	// Read only to confirm farms joined with 1.3.2 or older (confirmOld):
+	// this computer trusted them, or was installed with --trust-files.
+	TrustFiles     bool     `json:"trust_files"`
 	TrustedServers []string `json:"trusted_servers"`
-	TrustNext      bool     `json:"trust_next"`      // trust the server this computer works for next (--trust-files)
-	TrustFlagUsed  bool     `json:"trust_flag_used"` // --trust-files was applied once: ignored from then on
+	TrustNext      bool     `json:"trust_next"` // --trust-files: confirm the farm this computer joined
+	// FarmOff: farms whose server turned this computer off from its page
+	// (the other farms still get it).
+	FarmOff []string `json:"farm_off,omitempty"`
+	// Refused: servers (fingerprints) that refused this computer: it never
+	// asks them again by itself.
+	Refused []string `json:"refused,omitempty"`
 
 	UpdateCheck     string    `json:"update_check"` // daily, weekly (default), monthly, never
 	AutoUpdate      bool      `json:"auto_update"`  // install updates by itself (default on)
@@ -149,23 +152,27 @@ func (s Settings) trusts(serverID string) bool {
 	return false
 }
 
-// setTrust adds or removes a server from the trusted ones.
-func (s *Settings) setTrust(serverID string, on bool) {
+func without(list []string, v string) []string {
 	var keep []string
-	for _, id := range s.TrustedServers {
-		if id != serverID {
-			keep = append(keep, id)
+	for _, x := range list {
+		if x != v {
+			keep = append(keep, x)
 		}
 	}
-	if on && serverID != "" {
-		keep = append(keep, serverID)
+	return keep
+}
+
+func contains(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
 	}
-	s.TrustedServers = keep
+	return false
 }
 
 func defaultSettings() Settings {
-	return Settings{WorkerEnabled: true, LowPriority: true, UseGPU: true, ServerRenders: true, UpdateCheck: "weekly", AutoUpdate: true,
-		AutoJoin: true, AutoAccept: true}
+	return Settings{WorkerEnabled: true, LowPriority: true, UseGPU: true, ServerRenders: true, UpdateCheck: "weekly", AutoUpdate: true}
 }
 
 func loadSettings(path string) Settings {

@@ -104,8 +104,9 @@ func managerAsset() string {
 }
 
 // ensureManager returns RenderRanch's build of Flamenco Manager: the official
-// source plus one patch (flamenco-manager/manager-key.patch) that makes it
-// refuse every request without a per-run key. Only RenderRanch's proxy knows
+// source plus RenderRanch's patches (flamenco-manager/): one makes it
+// refuse every request without a per-run key (another keeps a job going when
+// a task fails in a two-computer farm). Only RenderRanch's proxy knows
 // the key, so no other program or web page on the server can use the
 // Manager's API, which can run programs and change its configuration.
 // The build comes from the RenderRanch release of the same version, checked
@@ -182,7 +183,7 @@ shaman:
 task_timeout: 30m0s
 worker_timeout: 1m0s
 blocklist_threshold: 3
-task_fail_after_softfail_count: 3
+task_fail_after_softfail_count: 12
 variables:
   blender:
     values:
@@ -247,6 +248,25 @@ func (f *flamencoAPI) do(method, p string, in, out any) error {
 		return json.Unmarshal(b, out)
 	}
 	return nil
+}
+
+// taskLogTail is the last lines of a task's log.
+func (f *flamencoAPI) taskLogTail(id string) string {
+	req, err := http.NewRequest("GET", f.base+"/api/v3/tasks/"+id+"/logtail", nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("X-RR-Manager-Key", f.key)
+	resp, err := f.c.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode >= 300 {
+		return ""
+	}
+	return string(b)
 }
 
 type fJob struct {
@@ -329,6 +349,24 @@ func (f *flamencoAPI) setJobStatus(id, status, reason string) error {
 
 func (f *flamencoAPI) deleteJob(id string) error {
 	return f.do("DELETE", "/api/v3/jobs/"+id, nil, nil)
+}
+
+// fBlock: a worker Flamenco no longer gives tasks of a job to (it failed
+// or handed back several).
+type fBlock struct {
+	WorkerID   string `json:"worker_id"`
+	TaskType   string `json:"task_type"`
+	WorkerName string `json:"worker_name,omitempty"`
+}
+
+func (f *flamencoAPI) jobBlocklist(id string) ([]fBlock, error) {
+	var out []fBlock
+	err := f.do("GET", "/api/v3/jobs/"+id+"/blocklist", nil, &out)
+	return out, err
+}
+
+func (f *flamencoAPI) clearJobBlocklist(id string, list []fBlock) error {
+	return f.do("DELETE", "/api/v3/jobs/"+id+"/blocklist", list, nil)
 }
 
 func (f *flamencoAPI) workers() ([]fWorker, error) {

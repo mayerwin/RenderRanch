@@ -499,7 +499,7 @@ func (a *farmAuth) mayAutoAcceptLocked(q *JoinRequest) bool {
 		return false // removed by the user: coming back takes a click
 	}
 	for _, w := range a.workers {
-		if !w.Local && strings.EqualFold(w.Name, q.Name) {
+		if strings.EqualFold(w.Name, q.Name) { // the server's own name too
 			return false
 		}
 	}
@@ -569,6 +569,11 @@ func (a *farmAuth) decide(id string, allow bool) (string, error) {
 		a.saveRemovedLocked()
 		log.Printf("refused %s (%s)", q.Name, q.Addr)
 		return q.Name, nil
+	}
+	for _, w := range a.workers {
+		if w.Local && strings.EqualFold(w.Name, q.Name) {
+			return "", errors.New("this computer (the server) has that name: rename the other computer, then let it ask again")
+		}
 	}
 	a.allowLocked(q, false)
 	return q.Name, nil
