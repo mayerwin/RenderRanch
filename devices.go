@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // DeviceProbe is what a computer's Blender renders and denoises on
@@ -47,7 +49,11 @@ func probeDevices(blender, scripts, cacheFile string) DeviceProbe {
 		if debug {
 			args = append(args, "--debug-cycles")
 		}
-		cmd := exec.Command(blender, append(args, "--", arg)...)
+		// A Blender that hangs (a stuck drive, a GPU driver) never blocks the
+		// app: the case counts as failed and is measured again next start.
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, blender, append(args, "--", arg)...)
 		hideWindow(cmd)
 		dieWithParent(cmd)
 		out, _ := cmd.CombinedOutput()
