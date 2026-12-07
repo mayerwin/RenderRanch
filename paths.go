@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -12,13 +13,15 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
-// Paths: everything the app writes lives under one folder, so removing the
-// app means deleting that folder (the app can do it itself: "Remove downloads").
+// Paths: everything the app writes lives under one folder (on Windows,
+// RenderRanch-data next to the app), so removing the app means deleting
+// that folder too.
 type Paths struct {
-	Root     string // per-user data folder
+	Root     string // RenderRanch-data next to the app (Windows), or the per-user data folder
 	Blender  string // portable Blender versions downloaded by the app
 	Flamenco string // Flamenco binaries
 	Server   string // server state: jobs, packed .blend files, Flamenco Manager database
@@ -30,7 +33,13 @@ type Paths struct {
 	Settings string
 }
 
-func defaultDataDir() string {
+// dataDirName is the folder next to the app (Windows) that holds everything
+// it keeps: deleting the app and this folder removes RenderRanch entirely.
+const dataDirName = "RenderRanch-data"
+
+// legacyDataDir is where 1.3.4 and older kept their data on Windows (and
+// where Linux keeps it: services are installed and removed by a script).
+func legacyDataDir() string {
 	if runtime.GOOS == "windows" {
 		if d := os.Getenv("LOCALAPPDATA"); d != "" {
 			return filepath.Join(d, "RenderRanch")
@@ -41,6 +50,101 @@ func defaultDataDir() string {
 	}
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, ".local", "share", "renderranch")
+}
+
+// defaultDataDir: on Windows, a RenderRanch-data folder next to the app
+// (when that folder can be written; otherwise, e.g. in Program Files, the
+// per-user app data). Data from an older version is moved there once.
+func defaultDataDir() string {
+	legacy := legacyDataDir()
+	if runtime.GOOS != "windows" {
+		return legacy
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return legacy
+	}
+	if real, err := filepath.EvalSymlinks(self); err == nil {
+		self = real
+	}
+	appDir := filepath.Dir(self)
+	// OneDrive and iCloud cannot be told to skip a folder: an app kept there
+	// keeps its data in the per-user app data instead (Dropbox can: below).
+	for _, env := range []string{"OneDrive", "OneDriveConsumer", "OneDriveCommercial"} {
+		if od := os.Getenv(env); od != "" && strings.HasPrefix(strings.ToLower(appDir)+`\`, strings.ToLower(filepath.Clean(od))+`\`) {
+			return legacy
+		}
+	}
+	if strings.Contains(strings.ToLower(appDir), `\iclouddrive`) {
+		return legacy
+	}
+	dir := filepath.Join(appDir, dataDirName)
+	if !fileExists(dir) {
+		if fileExists(filepath.Join(legacy, "settings.json")) {
+			// Moved, not copied: the farm keeps its identity and nothing is
+			// left behind in AppData. When it cannot be moved now (another
+			// copy of the app uses it), it is used where it is this time.
+			dropboxIgnore(legacy) // before it lands in a synced folder (it moves with it)
+			if err := os.Rename(legacy, dir); err != nil {
+				// Only another drive is copied (ERROR_NOT_SAME_DEVICE); a
+				// folder in use stays where it is until the next start.
+				var le *os.LinkError
+				if !errors.As(err, &le) || le.Err != syscall.Errno(17) {
+					return legacy
+				}
+				os.MkdirAll(dir, 0o755)
+				dropboxIgnore(dir)
+				if copyErr := copyTree(legacy, dir); copyErr != nil {
+					os.RemoveAll(dir)
+					return legacy
+				}
+				os.RemoveAll(legacy)
+			}
+		} else if err := os.MkdirAll(dir, 0o755); err != nil {
+			return legacy // the app's folder is read-only
+		}
+	}
+	dropboxIgnore(dir)
+	return dir
+}
+
+// dropboxIgnore: Blender copies and renders in progress never go to the
+// cloud when the app sits in a Dropbox folder (an NTFS stream Dropbox reads;
+// harmless elsewhere).
+func dropboxIgnore(dir string) {
+	os.WriteFile(dir+":com.dropbox.ignored", []byte("1"), 0o644)
+}
+
+// copyTree copies a folder (used when moving data to another drive).
+func copyTree(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, path)
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		info, _ := d.Info()
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, in); err != nil {
+			out.Close()
+			return err
+		}
+		return out.Close()
+	})
 }
 
 func newPaths(root string) (*Paths, error) {

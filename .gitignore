@@ -1,3 +1,4 @@
 dist/
 rsrc_windows_*.syso
 .secrets/
+RenderRanch-data/

@@ -29,7 +29,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/server.png" alt="RenderRanch server page: a render in progress with the latest frame, progress bar and time left, the computers helping, and a new computer asking to join" width="100%">
+  <img src="docs/screenshots/server.png" alt="RenderRanch server page: a render in progress with its latest frame, frames done and time left, a finished render, the farm's computers with their settings, a new computer asking to join, and the Blender every computer uses" width="100%">
 </p>
 
 RenderRanch turns the computers you already have into a render farm for Blender. The same small app runs on each of them: one is the **server** (it has the `.blend` file), the others are **workers**. They find each other on the local network, every computer gets the server's exact Blender version by itself, and the frames and the final MP4 land next to your `.blend` file.
@@ -50,7 +50,7 @@ That's all. Every computer renders a share of the frames, and new computers can 
 
 <p align="center">
   <img src="docs/screenshots/choose.png" alt="First screen: choose Server (I have the animation) or Worker (help render)" width="49%">
-  <img src="docs/screenshots/worker.png" alt="Worker page: status, take part in renders, keep this computer usable, use the graphics card" width="49%">
+  <img src="docs/screenshots/worker.png" alt="Worker page: rendering, with switches to take part in renders, keep the computer usable and use the graphics card, and the server it works for" width="49%">
 </p>
 
 ## ✨ Features
@@ -67,10 +67,10 @@ That's all. Every computer renders a share of the frames, and new computers can 
 - **Checks your file first**: missing textures, no camera, caches that can't travel (fluid bakes, Alembic, VDB) are reported before you start.
 - **Survives problems:** a worker that crashes or is closed gives its frames back to the others; uploads are checksummed; pause, resume and cancel at any time; render only the missing frames afterwards.
 - **Keeps your computer usable:** workers render at low priority by default, and each computer has a switch to stop taking part.
-- **Stays tidy:** everything the app downloads lives in one folder (`%LOCALAPPDATA%\RenderRanch` on Windows, `~/.local/share/renderranch` on Linux). Downloaded job files are deleted when the app closes, and nothing is written to the registry.
+- **Stays tidy:** everything the app keeps lives in one folder. On Windows it is `RenderRanch-data`, next to `RenderRanch.exe`: delete both and RenderRanch is gone (in a OneDrive folder, it uses `%LOCALAPPDATA%\RenderRanch` instead; in a Dropbox folder, the data folder is kept out of the sync). On Linux it is `~/.local/share/renderranch`. Downloaded job files are deleted when the app closes, and nothing is written to the registry. **Settings** (the ⚙ button) opens the folder and can free the disk space the Blender copies take.
 - **Windows and Linux.** Linux machines can be headless workers that you switch on only when needed, from Home Assistant or a simple HTTP call (see below).
 - **Falls back to the CPU** on a computer whose GPU fails (driver or memory), so its frames still get rendered.
-- **Updates itself.** While the app is open the server checks GitHub once a week, and installs a new version between renders after checking its signature. Workers install the server's version by themselves (Linux services too), so the whole farm always runs the same version. The period (daily, weekly, monthly, never) and the automatic install can be changed at the bottom of the page. Nothing is scheduled on your computer: when the app is closed, it does nothing.
+- **Updates itself.** While the app is open the server checks GitHub once a week, and installs a new version between renders after checking its signature. Workers install the server's version by themselves (Linux services too), so the whole farm always runs the same version. The period (daily, weekly, monthly, never) and the automatic install can be changed in **Settings** (the ⚙ button at the top right). Nothing is scheduled on your computer: when the app is closed, it does nothing.
 
 ## ⬇️ Download
 

@@ -44,6 +44,7 @@ async function poll() {
     if (build && S.build && S.build !== build) { location.reload(); return; }
     build = build || S.build;
     render();
+    if (location.hash === "#settings" && !drawerOpen) { history.replaceState(null, "", location.pathname); openDrawer(); }
   } catch (e) {
     $("#main").innerHTML = `<div class="banner error"><b>The app is not running.</b><br>Open RenderRanch again to continue.</div>`;
     shownRole = null;
@@ -65,33 +66,40 @@ function render() {
   }
   if (S.role === "server") renderServer();
   if (S.role === "worker") renderWorker();
-  renderFoot();
+  renderDrawer();
 }
 
+const ICON_GEAR = `<svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.8" d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="m19.4 13.5.1-1.5-.1-1.5 2-1.6-2-3.4-2.4 1a7.6 7.6 0 0 0-2.6-1.5L14 2.5h-4l-.4 2.5A7.6 7.6 0 0 0 7 6.5l-2.4-1-2 3.4 2 1.6-.1 1.5.1 1.5-2 1.6 2 3.4 2.4-1a7.6 7.6 0 0 0 2.6 1.5l.4 2.5h4l.4-2.5a7.6 7.6 0 0 0 2.6-1.5l2.4 1 2-3.4-2-1.6Z"/></svg>`;
+
+// The header: who this computer is and how it is doing, the update notice
+// when there is one, and the settings.
 function renderTop() {
-  const t = $("#topActions");
   const role = S.role;
-  let html = "";
+  let mid = "";
   if (role) {
-    html += `<span class="pill ${role}">${role === "server" ? "🖥️ Server" : "🤝 Worker"} · ${esc(S.host)}</span>`;
-    if (!S.service) html += `<button class="btn small ghost" id="btnRole">Change role</button>`;
+    let lamp = "", what = "";
+    if (role === "server" && S.server) {
+      const jobs = S.server.jobs || [];
+      const busy = jobs.some((j) => j.status === "rendering");
+      const n = (S.server.workers || []).length;
+      lamp = S.server.state === "error" ? "warn" : busy ? "busy" : S.server.state === "starting" ? "warn" : "";
+      what = S.server.state === "starting" ? "getting ready" : busy ? "rendering" : `${n} computer${n === 1 ? "" : "s"}`;
+    } else if (role === "worker" && S.worker) {
+      const l = S.worker.level;
+      lamp = l === "rendering" ? "busy" : l === "ready" ? "" : l === "paused" ? "off" : "warn";
+      what = (heroTitles[l] || l || "").toLowerCase();
+    }
+    mid = `<span class="who ${role}"><span class="lamp ${lamp}"></span><span class="role-tag">${role}</span><span class="host">${esc(S.host)}</span><span class="muted">${esc(what)}</span></span>`;
   }
-  if (!S.service) html += `<button class="btn small ghost" id="btnQuit" title="Stop the app on this computer">Quit</button>`;
-  if (t.dataset.h !== html) {
-    t.innerHTML = html;
-    t.dataset.h = html;
-    const br = $("#btnRole");
-    if (br) br.onclick = () => {
-      if (confirmBusy()) act(() => api("/api/role", { role: "", remember: false }));
-    };
-    const bq = $("#btnQuit");
-    if (bq) bq.onclick = () => {
-      if (!confirmBusy()) return;
-      api("/api/quit", {}).catch(() => {});
-      setTimeout(() => { $("#main").innerHTML = `<div class="banner info"><b>Stopped.</b> You can close this tab.</div>`; }, 400);
-    };
-  }
-  $("#subtitle").textContent = role === "server" ? "This computer shares the work" : role === "worker" ? "This computer helps render" : "Easy render farm for Blender";
+  setHTML($("#topMid"), mid);
+  const u = S.update || {};
+  const html = (u.available ? `<button class="upd-pill" id="btnUpdPill" title="A new version is available">↑ Version ${esc(u.latest)}</button>` : "") +
+    `<button class="icon-btn" id="btnSettings" aria-label="Settings" title="Settings">${ICON_GEAR}${u.available ? `<span class="badge"></span>` : ""}</button>`;
+  setHTML($("#topActions"), html, () => {
+    $("#btnSettings").onclick = () => openDrawer();
+    const up = $("#btnUpdPill");
+    if (up) up.onclick = () => openDrawer("dUpdates");
+  });
 }
 
 function confirmBusy() {
@@ -101,56 +109,98 @@ function confirmBusy() {
   return window.confirm("A render is running. Stop the server anyway? It can resume later from where it stopped.");
 }
 
-function updateText(u) {
-  if (u.installing) return `<span><b>${esc(u.status || "Installing the update…")}</b></span>`;
-  if (u.available) {
-    const how = !u.can_install ? `<a href="${esc(u.url)}" target="_blank" rel="noopener">download it</a>`
-      : u.waiting ? `installs when this render is done, or <a href="#" id="lnkInstall">install now</a>`
-      : `<a href="#" id="lnkInstall">install now</a>`;
-    return `<span><b>Version ${esc(u.latest)} is available</b>: ${how}</span>`;
-  }
-  return `<a href="#" id="lnkUpd" title="${u.checked && !u.checked.startsWith("0001") ? "Last checked " + new Date(u.checked).toLocaleString() : ""}">Check for updates</a>`;
+// ------------------------------------------------------------------ settings drawer
+let drawerOpen = false;
+function openDrawer(section) {
+  drawerOpen = true;
+  const d = $("#drawer"), sc = $("#scrim");
+  sc.hidden = false;
+  requestAnimationFrame(() => { sc.classList.add("on"); d.classList.add("on"); });
+  d.setAttribute("aria-hidden", "false");
+  renderDrawer();
+  if (section) $("#" + section).scrollIntoView({ block: "start" });
+  d.focus();
+}
+function closeDrawer() {
+  drawerOpen = false;
+  const d = $("#drawer"), sc = $("#scrim");
+  d.classList.remove("on"); sc.classList.remove("on");
+  d.setAttribute("aria-hidden", "true");
+  setTimeout(() => { if (!drawerOpen) sc.hidden = true; }, 250);
+}
+$("#drawerClose").onclick = closeDrawer;
+$("#scrim").onclick = closeDrawer;
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && drawerOpen) closeDrawer(); });
+$("#lnkIssue").href = REPO + "/issues";
+$("#btnLog").onclick = () => {
+  const l = $("#logBox");
+  l.hidden = !l.hidden;
+  $("#btnLog").textContent = l.hidden ? "Show" : "Hide";
+  renderDrawer();
+  if (!l.hidden) l.scrollTop = l.scrollHeight;
+};
+
+function drow(title, desc, control) {
+  return `<div class="drow"><div class="dtxt"><b>${title}</b>${desc ? `<span>${desc}</span>` : ""}</div>${control}</div>`;
+}
+function dtoggle(id, on) {
+  return `<label class="toggle"><input type="checkbox" id="${id}" ${on ? "checked" : ""}><i></i></label>`;
 }
 
-function fillUpdPanel() {
-  const p = $("#updPanel");
-  const st = S.settings;
-  p.innerHTML = `<b>Updates</b>
-    <label>Check for a new version
-      <select id="updPeriod">${["daily", "weekly", "monthly", "never"].map((x) => `<option value="${x}" ${st.update_check === x ? "selected" : ""}>${x[0].toUpperCase() + x.slice(1)}</option>`).join("")}</select></label>
-    <label class="check"><input type="checkbox" id="updAuto" ${st.auto_update ? "checked" : ""}> Install updates automatically (never during a render)</label>
-    <span class="muted small">Checks only happen while the app is open; nothing is scheduled on your computer.</span>`;
-  $("#updPeriod").onchange = (e) => act(() => api("/api/settings", { update_check: e.target.value }));
-  $("#updAuto").onchange = (e) => act(() => api("/api/settings", { auto_update: e.target.checked }));
-}
-
-function renderFoot() {
-  const f = $("#foot");
-  const u = S.update || {};
-  const html = `<span>v${esc(S.version)} · ${esc(S.os)}</span>
-    ${updateText(u)}
-    <a href="#" id="lnkUpdSet">Update settings</a>
-    <a href="#" id="lnkLog">Show log</a>
-    ${S.role ? "" : `<a href="#" id="lnkData">Downloads folder</a> <a href="#" id="lnkClean" title="Delete the Blender and Flamenco copies this app downloaded (they come back when needed)">Free disk space</a>`}
-    <span class="grow"></span>
-    <a href="${REPO}/issues" target="_blank" rel="noopener">Report a problem</a>
-    <a class="ghlink" href="${REPO}" target="_blank" rel="noopener" title="Source code, help and new versions"><svg class="gh" viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>RenderRanch on GitHub</span></a>`;
-  if (f.dataset.h !== html) {
-    f.innerHTML = html;
-    f.dataset.h = html;
-    $("#lnkLog").onclick = (e) => { e.preventDefault(); const l = $("#logBox"); if (l) l.hidden = !l.hidden; };
-    const lu = $("#lnkUpd");
-    if (lu) lu.onclick = (e) => { e.preventDefault(); act(async () => { const r = await api("/api/check-updates", {}); toast(r.error ? "Could not check: " + r.error : r.available ? "Version " + r.latest + " is available." : "You have the latest version."); }); };
-    const li = $("#lnkInstall");
-    if (li) li.onclick = (e) => { e.preventDefault(); act(async () => { await api("/api/install-update", {}); toast("Installing the new version: the page reloads by itself."); }); };
-    $("#lnkUpdSet").onclick = (e) => { e.preventDefault(); const p = $("#updPanel"); p.hidden = !p.hidden; if (!p.hidden) fillUpdPanel(); };
-    const ld = $("#lnkData");
-    if (ld) ld.onclick = (e) => { e.preventDefault(); api("/api/open-data", {}); };
-    const lc = $("#lnkClean");
-    if (lc) lc.onclick = (e) => { e.preventDefault(); if (window.confirm("Delete the Blender and Flamenco copies this app downloaded? They are downloaded again when needed.")) act(async () => { await api("/api/cleanup", {}); toast("Done."); }); };
-  }
+function renderDrawer() {
+  if (!S || !drawerOpen) return;
+  const st = S.settings, u = S.update || {};
+  const roleName = S.role === "server" ? "Server" : S.role === "worker" ? "Worker" : "Not chosen yet";
+  // This computer
+  setHTML($("#dComputer"), `<h3>This computer</h3>
+    ${drow(esc(S.host), `${esc(roleName)}${S.service ? " · Linux service" : ""}`,
+      S.service ? "" : S.role ? `<button class="btn small" id="dRole">Change role</button>` : "")}
+    ${S.service ? "" : drow("Start in this role next time", "Skip the first question when the app opens.", dtoggle("dRemember", st.remember_role))}
+    ${S.service ? "" : drow("Quit RenderRanch", "Stops the app on this computer. Renders resume where they stopped.", `<button class="btn small danger" id="dQuit">Quit</button>`)}`, () => {
+    const r = $("#dRole");
+    if (r) r.onclick = () => { if (confirmBusy()) { closeDrawer(); act(() => api("/api/role", { role: "", remember: false })); } };
+    const rm = $("#dRemember");
+    if (rm) rm.onchange = (e) => act(() => api("/api/settings", { remember_role: e.target.checked }));
+    const q = $("#dQuit");
+    if (q) q.onclick = () => {
+      if (!confirmBusy()) return;
+      closeDrawer();
+      api("/api/quit", {}).catch(() => {});
+      setTimeout(() => { $("#main").innerHTML = `<div class="banner info"><b>Stopped.</b> You can close this tab.</div>`; }, 400);
+    };
+  });
+  // Updates
+  const checked = u.checked && !u.checked.startsWith("0001") ? "Checked " + new Date(u.checked).toLocaleString() : "Not checked yet";
+  let state;
+  if (u.installing) state = `<div class="upd-state avail"><b>${esc(u.status || "Installing the update…")}</b><span class="spinner"></span></div>`;
+  else if (u.available) state = `<div class="upd-state avail"><span><b>Version ${esc(u.latest)} is available.</b>${u.waiting ? " It installs when this render is done." : ""}</span>
+      ${u.can_install ? `<button class="btn small primary" id="dInstall">Install now</button>` : `<a class="btn small" href="${esc(u.url)}" target="_blank" rel="noopener">Download it</a>`}</div>`;
+  else state = `<div class="upd-state"><span>${u.error ? esc("Could not check: " + u.error) : "You have the latest version."} <span class="muted small">${esc(checked)}</span></span>
+      <button class="btn small" id="dCheck">Check now</button></div>`;
+  setHTML($("#dUpdates"), `<h3>Updates</h3>
+    <div class="ver">${esc(S.version)}<small>${esc(S.os)}</small></div>
+    ${state}
+    ${drow("Look for new versions", "Only while the app is open: nothing is scheduled on this computer.",
+      `<select id="dPeriod">${["daily", "weekly", "monthly", "never"].map((x) => `<option value="${x}" ${st.update_check === x ? "selected" : ""}>${x[0].toUpperCase() + x.slice(1)}</option>`).join("")}</select>`)}
+    ${drow("Install them by itself", S.role === "worker" ? "A worker always installs its server's version, so the farm runs one version." : "Never during a render.", dtoggle("dAuto", st.auto_update))}`, () => {
+    $("#dPeriod").onchange = (e) => act(() => api("/api/settings", { update_check: e.target.value }));
+    $("#dAuto").onchange = (e) => act(() => api("/api/settings", { auto_update: e.target.checked }));
+    const c = $("#dCheck");
+    if (c) c.onclick = () => act(async () => { const r = await api("/api/check-updates", {}); toast(r.error ? "Could not check: " + r.error : r.available ? "Version " + r.latest + " is available." : "You have the latest version."); });
+    const i = $("#dInstall");
+    if (i) i.onclick = () => act(async () => { await api("/api/install-update", {}); toast("Installing the new version: the page reloads by itself."); });
+  });
+  // Storage
+  setHTML($("#dStorage"), `<h3>Storage</h3>
+    ${drow("Data folder", `Everything RenderRanch keeps: Blender copies, renders in progress, settings. To remove RenderRanch, delete the app and this folder.<span class="path" style="margin-top:4px">${esc(S.data_dir || "")}</span>`, `<button class="btn small" id="dOpen">Open</button>`)}
+    ${drow("Free disk space", S.role ? "Deletes the Blender and Flamenco copies the app downloaded. Available after Change role, while this computer is neither server nor worker." : "Deletes the Blender and Flamenco copies the app downloaded. They come back when needed.",
+      `<button class="btn small" id="dClean" ${S.role ? "disabled" : ""}>Free space</button>`)}`, () => {
+    $("#dOpen").onclick = () => api("/api/open-data", {});
+    $("#dClean").onclick = () => { if (window.confirm("Delete the Blender and Flamenco copies this app downloaded? They are downloaded again when needed.")) act(async () => { await api("/api/cleanup", {}); toast("Done."); }); };
+  });
+  setHTML($("#dFoot"), `<span>RenderRanch ${esc(S.version)}</span><span>Esc to close</span>`);
   const lb = $("#logBox");
-  if (lb && !lb.hidden) {
+  if (!lb.hidden) {
     const atEnd = lb.scrollTop + lb.clientHeight >= lb.scrollHeight - 4;
     lb.textContent = (S.log || []).join("\n");
     if (atEnd) lb.scrollTop = lb.scrollHeight;
@@ -162,7 +212,6 @@ function layoutChoose() {
   const main = $("#main");
   main.innerHTML = "";
   main.appendChild($("#tplChoose").content.cloneNode(true));
-  main.insertAdjacentHTML("beforeend", `<pre class="log" id="logBox" hidden></pre>`);
   $("#remember").checked = !!S.settings.remember_role;
   main.querySelectorAll(".role").forEach((b) => {
     b.onclick = () => act(() => api("/api/role", { role: b.dataset.role, remember: $("#remember").checked }));
@@ -175,23 +224,22 @@ function layoutServer() {
     <div id="srvBanner"></div>
     <div class="grid2">
       <div>
-        <section class="card" id="newRender">
-          <h2>🎬 New render</h2>
+        <section class="card rise" id="newRender">
+          <h2>New render</h2>
           <div class="drop">
             <button class="btn primary big" id="btnPick">Choose a .blend file…</button>
-            <div class="muted small" style="margin-top:8px">The file is checked and packed (textures included) so every computer gets everything it needs.</div>
-            <div class="pathrow"><input id="pathIn" placeholder="…or paste the path of a .blend file here"><button class="btn" id="btnPath">Use</button></div>
+            <div class="hint">It is checked and packed, textures included, so every computer gets everything it needs.</div>
+            <div class="pathrow"><input id="pathIn" placeholder="…or paste the path of a .blend file"><button class="btn" id="btnPath">Use</button></div>
           </div>
           <div id="recentBox"></div>
         </section>
         <div id="jobs"></div>
       </div>
-      <div>
-        <section class="card" id="computers"><h2>💻 Computers</h2><div id="compList"></div></section>
-        <section class="card" id="farmInfo"></section>
-      </div>
-    </div>
-    <pre class="log" id="logBox" hidden></pre>`;
+      <aside class="side">
+        <section class="card rise" id="computers"><h2>Farm <span class="grow"></span><span class="count-chip" id="farmCount"></span></h2><div id="compList"></div></section>
+        <section class="card rise" id="farmInfo"></section>
+      </aside>
+    </div>`;
   $("#btnPick").onclick = () => act(async () => {
     const r = await api("/api/server/pick-file", {});
     if (r.path) await api("/api/server/prepare", { path: r.path });
@@ -212,7 +260,7 @@ async function loadRecent() {
     const list = await api("/api/server/recent");
     const box = $("#recentBox");
     if (!box || !list || !list.length) return;
-    box.innerHTML = `<div class="muted small" style="margin-top:14px">Recently opened in Blender:</div><div class="recent">` +
+    box.innerHTML = `<div class="recent-label">Recently opened in Blender</div><div class="recent">` +
       list.map((f, i) => `<button class="chip" data-i="${i}" title="${esc(f.path)}">${esc(f.name)}</button>`).join("") + `</div>`;
     box.querySelectorAll(".chip").forEach((c) => {
       c.onclick = () => act(() => api("/api/server/prepare", { path: list[+c.dataset.i].path }));
@@ -268,25 +316,27 @@ function stateWord(w) {
 
 function renderComputers(sv) {
   const ws = sv.workers || [];
+  const busy = ws.filter((w) => w.state === "rendering").length;
+  setHTML($("#farmCount"), ws.length ? `${ws.length} on · ${busy} rendering` : "");
   let html = "";
   for (const w of ws) {
     const prog = w.progress && w.progress.active ? ` · ${esc(w.progress.label)} ${w.progress.percent >= 0 ? Math.round(w.progress.percent) + "%" : ""}` : "";
     html += `<div class="comp"><span class="dot ${esc(w.state)}"></span>
-      <div class="info"><div class="name">${esc(w.name)}${w.local ? `<span class="tag">this computer</span>` : ""}${w.os ? `<span class="tag">${esc(w.os)}</span>` : ""}${w.version && w.version !== S.version ? `<span class="tag" title="It installs this server's version by itself">v${esc(w.version)}</span>` : ""}</div>
+      <div class="info"><div class="name">${esc(w.name)}${w.local ? `<span class="tag me">this computer</span>` : ""}${w.os ? `<span class="tag">${esc(w.os)}</span>` : ""}${w.version && w.version !== S.version ? `<span class="tag" title="It installs this server's version by itself">v${esc(w.version)}</span>` : ""}</div>
       <div class="detail">${esc(stateWord(w))}${w.detail ? " · " + esc(w.detail) : ""}${prog}</div>
       ${w.device ? `<div class="detail">⚙️ ${esc(w.device)}</div>` : ""}${remoteSettings(w)}</div>
-      <div class="count">${w.frames_done ? `${w.frames_done} frames` : ""}</div></div>`;
+      <div class="count">${w.frames_done ? `${w.frames_done}<small>frames</small>` : ""}</div></div>`;
   }
   if (!ws.length) html = `<div class="muted">No computer is connected yet.</div>`;
+  html = `<div>${html}</div>`;
   const others = ws.filter((w) => !w.local).length;
   html += `<div class="switch" style="margin-top:8px"><div class="txt"><b>This computer renders too</b><span>Turn off to keep it free while the others work.</span></div>
     <label class="toggle"><input type="checkbox" id="tgLocal" ${S.settings.server_renders ? "checked" : ""}><i></i></label></div>
 `;
   const reqs = sv.requests || [];
-  const reqHTML = reqs.map((q) => `<div class="banner info" style="margin:0 0 10px"><b>🙋 ${esc(q.name)}</b> <span class="muted">${esc(q.os)} · ${esc(q.addr)}</span> asks to join this farm.
-      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
-        <button class="btn primary" data-allow="${esc(q.id)}">Allow</button><button class="btn ghost" data-refuse="${esc(q.id)}">Refuse</button>
-        <span class="small muted">Optional check: the other computer shows <b style="font-family:ui-monospace,Consolas,monospace">${esc(q.code)}</b> too.</span></div></div>`).join("");
+  const reqHTML = reqs.map((q) => `<div class="request"><span class="who-asks">${esc(q.name)}</span> <span class="muted small">${esc(q.os)} · ${esc(q.addr)}</span><div class="small" style="margin-top:2px">asks to join this farm.</div>
+      <div class="row-btns"><button class="btn primary small" data-allow="${esc(q.id)}">Allow</button><button class="btn ghost small" data-refuse="${esc(q.id)}">Refuse</button>
+        <span class="small muted">It shows <b class="code">${esc(q.code)}</b> too (optional check).</span></div></div>`).join("");
   const names = reqs.map((q) => q.name.toLowerCase());
   const twins = names.some((n, i) => names.indexOf(n) !== i);
   const pairedNames = (sv.paired || []).filter((p) => !p.local).map((p) => p.name.toLowerCase());
@@ -333,8 +383,8 @@ function remoteSettings(w) {
   if (w.local) return "";
   if (w.manage === "on") {
     const items = [["enabled", "Renders", w.enabled], ["use_gpu", "Uses its GPU", w.use_gpu], ["low_priority", "Stays usable", w.low_priority]];
-    return `<div class="detail" data-name="${esc(w.name)}" style="display:flex;gap:14px;flex-wrap:wrap;margin-top:4px">` +
-      items.map(([k, label, on]) => `<label class="check small"><input type="checkbox" data-mk="${k}" ${on ? "checked" : ""} ${w.pending ? "disabled" : ""}> ${label}</label>`).join("") +
+    return `<div class="msets" data-name="${esc(w.name)}">` +
+      items.map(([k, label, on]) => `<label class="check"><input type="checkbox" data-mk="${k}" ${on ? "checked" : ""} ${w.pending ? "disabled" : ""}> ${label}</label>`).join("") +
       (w.pending ? `<span class="small muted">applying…</span>` : "") + `</div>`;
   }
   return `<div class="detail">Its settings can be changed from here once it runs this server's version (it updates itself).</div>`;
@@ -342,11 +392,10 @@ function remoteSettings(w) {
 
 function renderFarmInfo(sv) {
   const bl = sv.blender || {};
-  const html = `<h2>⚙️ Farm</h2>
-    <div class="small muted">Blender used by every computer</div>
-    <div style="margin:4px 0 10px"><b>Blender ${esc(bl.version || "…")}</b> <span class="muted small">${esc(bl.path || "")}</span>
-      <button class="btn small ghost" id="btnBl">Change</button></div>
-    <div class="small muted">Workers without this exact version download it by themselves (official build from blender.org, kept in the app's folder).</div>
+  const html = `<h2>Blender <span class="grow"></span><button class="btn small" id="btnBl">Change</button></h2>
+    <div class="farm-blender"><b>${esc(bl.version || "…")}</b><span class="muted small">used by every computer</span></div>
+    <div class="path" style="margin:6px 0 10px">${esc(bl.path || "")}</div>
+    <div class="small muted">A computer without this exact version gets the official build from blender.org by itself.</div>
     <div id="blList"></div>
 `;
   setHTML($("#farmInfo"), html, () => {
@@ -400,10 +449,10 @@ function renderJob(el, j) {
 
   let stats = "";
   if (started) {
-    stats = `<div class="stats"><span><b>${j.done}</b> / ${j.total} frames</span>
+    stats = `<div class="stats"><span class="big"><b>${j.done}</b> / ${j.total} frames</span>
       ${j.elapsed ? `<span>Time <b>${esc(j.elapsed)}</b></span>` : ""}
       ${j.eta ? `<span>About <b>${esc(j.eta)}</b> left</span>` : ""}
-      ${st === "encoding" ? `<span>Making the MP4…</span>` : ""}</div>
+      ${st === "encoding" ? `<span>Making the video…</span>` : ""}</div>
       <div class="bar"><i style="width:${j.percent.toFixed(1)}%"></i></div>`;
   } else if (j.status === "preparing") {
     stats = `<div class="stats">Opening the file in Blender and packing its textures…</div><div class="bar indet"><i></i></div>`;
@@ -416,7 +465,7 @@ function renderJob(el, j) {
       <span class="fact">Packed file <b>${(j.size / 1e6).toFixed(1)} MB</b></span></div>`;
   }
   const head = `${j.has_thumb ? `<div class="thumb" ${thumb}></div>` : ""}
-    <div class="meta"><div class="job-name">${esc(j.name)}<span class="status ${st}">${esc(statusWords[st] || st)}</span></div>
+    <div class="meta"><div class="job-name">${esc(j.name)} <span class="status ${st}">${esc(statusWords[st] || st)}</span></div>
     <div class="job-src">${esc(j.source)}</div>${stats}<div class="actions">${actions}</div></div>`;
   const headEl = $(".job-head", el);
   setHTML(headEl, head, () => {
@@ -570,10 +619,11 @@ function buildForm(fb, j) {
 // ------------------------------------------------------------------ worker
 function layoutWorker() {
   $("#main").innerHTML = `
-    <section class="card"><div class="hero" id="wHero"></div><div id="wProg" style="margin-top:14px"></div></section>
-    <section class="card" id="wSwitches"></section>
-    <section class="card" id="wConn"></section>
-    <pre class="log" id="logBox" hidden></pre>`;
+    <section class="card rise"><div class="hero" id="wHero"></div><div id="wProg" style="margin-top:16px"></div></section>
+    <div class="worker-grid">
+      <section class="card rise"><h2>This computer</h2><div id="wSwitches"></div></section>
+      <section class="card rise" id="wConn"></section>
+    </div>`;
 }
 
 const heroIcons = { join: "🤝", searching: "📡", preparing: "⏳", ready: "✅", rendering: "🎞️", paused: "⏸", error: "⚠️" };
@@ -582,6 +632,7 @@ const heroTitles = { join: "Join a farm", searching: "Looking for the server", p
 function renderWorker() {
   const w = S.worker;
   if (!w) return;
+  $("#wHero").className = "hero " + (w.level || "");
   setHTML($("#wHero"), `<div class="big-dot">${heroIcons[w.level] || "•"}</div>
     <div><h1>${esc(heroTitles[w.level] || w.level)}</h1><p>${esc(w.state)}</p></div>`);
   const p = w.progress || {};
@@ -627,7 +678,7 @@ function renderWorker() {
   }
   const farms = (w.farms || []).filter((f) => f.confirmed).map((f) => `<div class="comp small"><div class="info">${esc(f.name)}${f.current ? ' <span class="tag">working for it now</span>' : ""} <span class="muted">joined ${esc(new Date(f.since).toLocaleDateString())}</span></div>
     <button class="btn small ghost" data-forget-farm="${esc(f.server_id)}">Forget</button></div>`).join("");
-  setHTML($("#wConn"), joinHTML + `<h2>🔗 Server</h2>
+  setHTML($("#wConn"), joinHTML + `<h2>Server</h2>
     <div>${w.server ? `<b>${esc(w.server)}</b> <span class="muted">${esc(w.address)}</span>` : `<span class="muted">Not found yet</span>`}</div>
     ${w.blender ? `<div class="small muted" style="margin-top:6px">Blender ${esc(w.blender)}${w.device ? " · " + esc(w.device) : ""}</div>` : ""}
     <details class="adv" ${st.server_address ? "open" : ""}><summary>Connect to a server by its address</summary>

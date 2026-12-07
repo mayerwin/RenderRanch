@@ -3,52 +3,84 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>RenderRanch · Easy render farm for Blender</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/bricolage.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
 <header class="top">
-  <div class="brand">
-    <img src="icon.svg" alt="" width="34" height="34">
-    <div>
-      <div class="title">RenderRanch</div>
-      <div class="sub" id="subtitle">Easy render farm for Blender</div>
-    </div>
+  <div class="top-in">
+    <a class="brand" href="/" aria-label="RenderRanch">
+      <img src="icon.svg" alt="" width="30" height="30">
+      <span class="wordmark">Render<em>Ranch</em></span>
+    </a>
+    <div class="top-mid" id="topMid"></div>
+    <div class="top-actions" id="topActions"></div>
   </div>
-  <div class="top-actions" id="topActions"></div>
+  <div class="sprockets" aria-hidden="true"></div>
 </header>
 
 <main id="main">
-  <div class="loading">Starting…</div>
+  <div class="loading"><span class="spinner"></span>Starting…</div>
 </main>
 
-<div class="upd-panel" id="updPanel" hidden></div>
-<footer class="foot" id="foot"></footer>
+<div class="scrim" id="scrim" hidden></div>
+<aside class="drawer" id="drawer" aria-label="Settings" aria-hidden="true" tabindex="-1">
+  <div class="drawer-head">
+    <h2>Settings</h2>
+    <button class="icon-btn" id="drawerClose" aria-label="Close settings" title="Close (Esc)">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    </button>
+  </div>
+  <div class="drawer-body">
+    <section class="dsec" id="dComputer"></section>
+    <section class="dsec" id="dUpdates"></section>
+    <section class="dsec" id="dStorage"></section>
+    <section class="dsec" id="dDiag">
+      <h3>Diagnostics</h3>
+      <div class="drow">
+        <div class="dtxt"><b>Activity log</b><span>What the app did on this computer, live.</span></div>
+        <button class="btn small" id="btnLog">Show</button>
+      </div>
+      <pre class="log" id="logBox" hidden></pre>
+      <div class="drow">
+        <div class="dtxt"><b>Something went wrong?</b><span>Describe it, with the log if you can.</span></div>
+        <a class="btn small" id="lnkIssue" target="_blank" rel="noopener">Report a problem</a>
+      </div>
+    </section>
+  </div>
+  <div class="drawer-foot" id="dFoot"></div>
+</aside>
 
 <template id="tplChoose">
   <section class="choose">
+    <p class="eyebrow">First, one question</p>
     <h1>What should this computer do?</h1>
     <p class="lead">Use the <b>same app</b> on every computer. One of them is the server: it has the Blender file. The others are workers: they help render it.</p>
     <div class="roles">
       <button class="role" data-role="server">
-        <span class="role-icon">🖥️</span>
+        <span class="role-num">01</span>
         <span class="role-name">Server</span>
         <span class="role-what">I have the animation</span>
-        <span class="role-desc">Pick a .blend file, check a few settings, press Start. Every computer helps, this one too, and you get the frames and an MP4 video here.</span>
+        <span class="role-desc">Pick a .blend file, check a few settings, press Start. Every computer helps, this one too, and the frames and the video arrive here.</span>
+        <span class="role-go">Use this computer as the server →</span>
       </button>
       <button class="role" data-role="worker">
-        <span class="role-icon">🤝</span>
+        <span class="role-num">02</span>
         <span class="role-name">Worker</span>
         <span class="role-what">Help render</span>
-        <span class="role-desc">This computer finds the server on your network by itself, gets the right Blender, and renders frames for it. Nothing to set up.</span>
+        <span class="role-desc">Pick your server in the list, then click Allow on the server's page, once. From then on this computer gets the right Blender and renders frames for it.</span>
+        <span class="role-go">Use this computer as a worker →</span>
       </button>
     </div>
     <label class="check remember"><input type="checkbox" id="remember"> Remember my choice and start like this next time</label>
     <ol class="steps">
-      <li><b>Main computer:</b> open the app, choose <b>Server</b>, pick your .blend file.</li>
-      <li><b>Other computers:</b> open the app, choose <b>Worker</b>.</li>
-      <li>Press <b>Start rendering</b>. Frames and the video arrive next to your .blend file.</li>
+      <li><span>1</span><div><b>Main computer:</b> open the app, choose <b>Server</b>, pick your .blend file.</div></li>
+      <li><span>2</span><div><b>Other computers:</b> open the app, choose <b>Worker</b>, pick the server, click <b>Allow</b> on the server.</div></li>
+      <li><span>3</span><div>Press <b>Start rendering</b>. Frames and the video arrive next to your .blend file.</div></li>
     </ol>
   </section>
 </template>
