@@ -180,6 +180,16 @@ func (a *App) serveUI() error {
 		openPath(a.paths.Root)
 		ok(w)
 	})
+	mux.HandleFunc("/api/data-usage", func(w http.ResponseWriter, r *http.Request) {
+		// The data folder's size, so the page can say what it holds and
+		// what "Free disk space" gives back.
+		total := dirSize(a.paths.Root)
+		var downloads int64
+		for _, d := range []string{a.paths.Blender, a.paths.Flamenco, a.paths.Cache, a.paths.Tmp, a.paths.Bin} {
+			downloads += dirSize(d)
+		}
+		writeJSON(w, 200, map[string]any{"path": a.paths.Root, "total": total, "downloads": downloads})
+	})
 	mux.HandleFunc("/api/cleanup", func(w http.ResponseWriter, r *http.Request) {
 		if err := a.removeDownloads(); err != nil {
 			fail(w, err)
@@ -494,7 +504,7 @@ func (a *App) serveUI() error {
 //
 // readOnlyAPI lists the only /api/ paths answered to GET; everything else
 // must be a JSON POST (a link or an <img> on another site cannot do that).
-var readOnlyAPI = map[string]bool{"/api/hello": true, "/api/state": true, "/api/worker": true,
+var readOnlyAPI = map[string]bool{"/api/hello": true, "/api/state": true, "/api/worker": true, "/api/data-usage": true,
 	"/api/server/recent": true, "/api/server/frame": true, "/api/server/blenders": true}
 
 func guardUI(h http.Handler, listenHost string) http.Handler {
@@ -558,4 +568,18 @@ func homeDir() string {
 		return filepath.Join(h, "Videos")
 	}
 	return h
+}
+
+// dirSize adds up the files under a folder.
+func dirSize(dir string) int64 {
+	var n int64
+	filepath.WalkDir(dir, func(_ string, d os.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() {
+			if fi, err := d.Info(); err == nil {
+				n += fi.Size()
+			}
+		}
+		return nil
+	})
+	return n
 }

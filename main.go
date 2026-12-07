@@ -57,7 +57,7 @@ func main() {
 	role := flag.String("role", "", "start directly as \"server\" or \"worker\" instead of asking")
 	service := flag.Bool("service", false, "headless mode: no browser, no prompts (for Linux services)")
 	listen := flag.String("listen", fmt.Sprintf("127.0.0.1:%d", uiPort), "address of the local web interface")
-	dataDir := flag.String("data", "", "folder for everything the app keeps (default: RenderRanch-data next to the app on Windows, ~/.local/share/renderranch on Linux)")
+	dataDir := flag.String("data", "", "folder for everything the app keeps (default: %LOCALAPPDATA%\\RenderRanch on Windows, ~/.local/share/renderranch on Linux)")
 	serverAddr := flag.String("server", "", "worker: server address (host or host:port) instead of auto-discovery")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	noBrowser := flag.Bool("no-browser", false, "do not open the control page in the browser")

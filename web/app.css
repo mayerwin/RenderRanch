@@ -80,7 +80,7 @@ input[type=checkbox], input[type=radio] { width: 17px; height: 17px; accent-colo
 .upd-pill:hover { background: #ff8a3d28; }
 
 /* ------------------------------------------------------------ layout */
-main { max-width: 1240px; margin: 0 auto; padding: 30px 28px 70px; }
+main { max-width: 1240px; margin: 0 auto; padding: 30px 28px 40px; min-height: calc(100vh - 160px); }
 .loading { color: var(--muted); padding: 90px 0; text-align: center; display: flex; gap: 12px; justify-content: center; align-items: center; }
 .spinner { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--line2); border-top-color: var(--accent); animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
@@ -298,6 +298,16 @@ details.adv summary:hover { color: var(--text); }
 
 .log { background: #0b0a08; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font: 11.5px/1.5 var(--mono);
   color: #c9bfae; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-word; margin: 6px 0 10px; }
+
+.foot { max-width: 1240px; margin: 0 auto; padding: 18px 28px 34px; display: flex; gap: 20px; flex-wrap: wrap; align-items: center;
+  color: var(--faint); font-size: 13px; border-top: 1px solid var(--line); }
+.foot a { color: var(--muted); text-decoration: none; }
+.foot a:hover { color: var(--text); text-decoration: underline; }
+.foot .grow { flex: 1; }
+.foot-ver { font-family: var(--mono); font-size: 12px; }
+.foot .ghlink { display: inline-flex; align-items: center; gap: 8px; padding: 6px 13px; border: 1px solid var(--line2); border-radius: 99px;
+  background: var(--panel); color: var(--text); font-weight: 600; }
+.foot .ghlink:hover { background: var(--panel3); text-decoration: none; }
 
 .toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: #2a2620; border: 1px solid #4d463b; color: var(--text);
   padding: 11px 18px; border-radius: 12px; z-index: 60; max-width: 90vw; box-shadow: 0 20px 40px -20px #000; animation: rise .25s both; }

@@ -67,6 +67,36 @@ function render() {
   if (S.role === "server") renderServer();
   if (S.role === "worker") renderWorker();
   renderDrawer();
+  renderFoot();
+}
+
+// The data folder's size (asked now and then: walking it takes a moment).
+let usage = null, usageAt = 0;
+async function refreshUsage(force) {
+  if (!force && Date.now() - usageAt < 60000) return;
+  usageAt = Date.now();
+  try { usage = await api("/api/data-usage"); } catch (e) { /* not important */ }
+  if (S) { renderFoot(); renderDrawer(); }
+}
+function gb(n) {
+  if (!n) return "0 MB";
+  return n >= 1e9 ? (n / 1e9).toFixed(1) + " GB" : Math.max(1, Math.round(n / 1e6)) + " MB";
+}
+
+const ICON_GH = `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>`;
+
+// The footer: the version, the data folder (so nobody wonders where the
+// downloads went), help and the project's page.
+function renderFoot() {
+  refreshUsage(false);
+  const html = `<span class="foot-ver">RenderRanch ${esc(S.version)} · ${esc(S.os)}</span>
+    <a href="#" id="lnkData" title="${esc(S.data_dir || "")}">Data folder${usage ? ` · ${gb(usage.total)}` : ""}</a>
+    <span class="grow"></span>
+    <a href="${REPO}/issues" target="_blank" rel="noopener">Report a problem</a>
+    <a class="ghlink" href="${REPO}" target="_blank" rel="noopener" title="Source code, help and new versions">${ICON_GH}<span>GitHub</span></a>`;
+  setHTML($("#foot"), html, () => {
+    $("#lnkData").onclick = (e) => { e.preventDefault(); openDrawer("dStorage"); };
+  });
 }
 
 const ICON_GEAR = `<svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.8" d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z"/><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="m19.4 13.5.1-1.5-.1-1.5 2-1.6-2-3.4-2.4 1a7.6 7.6 0 0 0-2.6-1.5L14 2.5h-4l-.4 2.5A7.6 7.6 0 0 0 7 6.5l-2.4-1-2 3.4 2 1.6-.1 1.5.1 1.5-2 1.6 2 3.4 2.4-1a7.6 7.6 0 0 0 2.6 1.5l.4 2.5h4l.4-2.5a7.6 7.6 0 0 0 2.6-1.5l2.4 1 2-3.4-2-1.6Z"/></svg>`;
@@ -117,6 +147,7 @@ function openDrawer(section) {
   sc.hidden = false;
   requestAnimationFrame(() => { sc.classList.add("on"); d.classList.add("on"); });
   d.setAttribute("aria-hidden", "false");
+  refreshUsage(true);
   renderDrawer();
   if (section) $("#" + section).scrollIntoView({ block: "start" });
   d.focus();
@@ -131,7 +162,6 @@ function closeDrawer() {
 $("#drawerClose").onclick = closeDrawer;
 $("#scrim").onclick = closeDrawer;
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && drawerOpen) closeDrawer(); });
-$("#lnkIssue").href = REPO + "/issues";
 $("#btnLog").onclick = () => {
   const l = $("#logBox");
   l.hidden = !l.hidden;
@@ -192,11 +222,12 @@ function renderDrawer() {
   });
   // Storage
   setHTML($("#dStorage"), `<h3>Storage</h3>
-    ${drow("Data folder", `Everything RenderRanch keeps: Blender copies, renders in progress, settings. To remove RenderRanch, delete the app and this folder.<span class="path" style="margin-top:4px">${esc(S.data_dir || "")}</span>`, `<button class="btn small" id="dOpen">Open</button>`)}
-    ${drow("Free disk space", S.role ? "Deletes the Blender and Flamenco copies the app downloaded. Available after Change role, while this computer is neither server nor worker." : "Deletes the Blender and Flamenco copies the app downloaded. They come back when needed.",
+    <div class="ver">${usage ? gb(usage.total) : "…"}<small>in the data folder</small></div>
+    ${drow("Data folder", `Everything RenderRanch keeps: the Blender copies it downloaded, renders in progress, settings and the farm's identity. To remove RenderRanch completely, delete the app and this folder.<span class="path" style="margin-top:4px">${esc(S.data_dir || "")}</span>`, `<button class="btn small" id="dOpen">Open</button>`)}
+    ${drow("Free disk space", `${usage && usage.downloads ? `Frees ${gb(usage.downloads)}: ` : ""}deletes the Blender and Flamenco copies the app downloaded; they come back when needed. Settings and farms are kept.${S.role ? " Available after Change role, while this computer is neither server nor worker." : ""}`,
       `<button class="btn small" id="dClean" ${S.role ? "disabled" : ""}>Free space</button>`)}`, () => {
     $("#dOpen").onclick = () => api("/api/open-data", {});
-    $("#dClean").onclick = () => { if (window.confirm("Delete the Blender and Flamenco copies this app downloaded? They are downloaded again when needed.")) act(async () => { await api("/api/cleanup", {}); toast("Done."); }); };
+    $("#dClean").onclick = () => { if (window.confirm("Delete the Blender and Flamenco copies this app downloaded? They are downloaded again when needed.")) act(async () => { await api("/api/cleanup", {}); await refreshUsage(true); toast("Done."); }); };
   });
   setHTML($("#dFoot"), `<span>RenderRanch ${esc(S.version)}</span><span>Esc to close</span>`);
   const lb = $("#logBox");

@@ -26,7 +26,7 @@ Easy render farm for Blender. One Go executable (Windows `RenderRanch.exe`, Linu
 ## Rules
 
 - Product name is **RenderRanch** (one word). "Blender" only appears in descriptions ("for Blender"), per the Blender Foundation trademark guidelines.
-- Everything the app writes lives in its data folder: on Windows `RenderRanch-data` next to the exe (Erwin, 2026-12-07: deleting the app and that folder removes RenderRanch), marked `com.dropbox.ignored` (NTFS stream, set before a move), and `%LOCALAPPDATA%\RenderRanch` when the exe is in OneDrive/iCloud or a read-only folder; older data there is moved once (`defaultDataDir`). Linux: `~/.local/share/renderranch`. Never the registry. Web page: fonts in `web/fonts` (OFL, licence file there), settings in the ⚙ drawer (no footer), `#settings` opens it.
+- Everything the app writes lives in its data folder (`%LOCALAPPDATA%\RenderRanch`, `~/.local/share/renderranch`); never the registry, never next to the exe (it often sits in a synced folder; Erwin tried a sibling folder on 2026-12-07 and went back). The page makes it visible: footer link with its size (`/api/data-usage`), Settings > Storage (open, free space). Web page: fonts in `web/fonts` (OFL, licence file there), settings in the ⚙ drawer (`#settings` opens it), footer keeps the version, data folder, Report a problem and GitHub.
 - The `rr-task` copy must never start the UI: it opened one browser tab per task once (2026-12-05).
 - A render is never "done" unless every frame file is on disk (`missingFrames`).
 - Updates are only shown in the page footer, never as a popup. Nothing is ever scheduled on the OS: checks run only while the app is open.
